@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+**/node_modules
+**/dist
+**/coverage
+.playwright-cli
+output
+test-results
+playwright-report
+*.log
+README.md

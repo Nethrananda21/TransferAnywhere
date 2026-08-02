@@ -1,0 +1,27 @@
+{
+  "name": "transfer-anywhere",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @transfer/server --filter @transfer/web dev",
+    "build": "pnpm --filter @transfer/protocol build && pnpm --filter @transfer/web build && pnpm --filter @transfer/server build",
+    "typecheck": "pnpm --filter @transfer/protocol build && pnpm -r typecheck",
+    "test": "pnpm -r --if-present test",
+    "lint": "eslint . --max-warnings=0",
+    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "format": "prettier --write ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.0.0",
+    "globals": "^17.3.0",
+    "prettier": "^3.6.2",
+    "typescript": "^6.0.0",
+    "typescript-eslint": "^8.65.0"
+  }
+}

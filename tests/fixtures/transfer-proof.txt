@@ -1,0 +1,2 @@
+Transfer Anywhere end-to-end verification.
+This content must arrive byte-for-byte over the WebRTC DataChannel.

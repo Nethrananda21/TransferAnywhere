@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+.env
+.env.local
+playwright-report/
+test-results/
+.playwright-cli/
+output/
+*.log
+.DS_Store
