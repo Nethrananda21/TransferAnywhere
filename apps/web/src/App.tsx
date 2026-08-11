@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   ArrowLeft,
@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   File,
   FolderDown,
+  FolderUp,
   Gauge,
   Link2,
   LockKeyhole,
@@ -23,8 +24,9 @@ import {
 } from "lucide-react";
 import QRCode from "qrcode";
 import type {
-  IceServerConfig,
+  IceAccess,
   ServerMessage,
+  SignalData,
   TransferManifest,
 } from "@transfer/protocol";
 import {
@@ -35,6 +37,10 @@ import {
 } from "./lib/format.js";
 import { SignalingClient } from "./lib/signaling.js";
 import {
+  PairingKeyAgreement,
+  type PairingSession,
+} from "./lib/pairing-crypto.js";
+import {
   cleanupStaleTransfers,
   createReceiveSink,
   startBrowserDownload,
@@ -42,15 +48,59 @@ import {
 } from "./lib/storage.js";
 import { useTransferLifecycle } from "./lib/use-transfer-lifecycle.js";
 import {
+  FileSelectionError,
+  filesFromDrop,
+  MAX_TRANSFER_FILES,
+  transferFolderNames,
+  transferRelativePath,
+} from "./lib/file-selection.js";
+import {
   PeerTransfer,
-  type SignalData,
+  type RelaySuggestionReason,
   type TransferPauseState,
   type TransferProgress,
   type TransportKind,
 } from "./lib/webrtc.js";
 
 type Mode = "home" | "send" | "receive";
-type JoinRequest = { requestId: string; deviceName: string; phrase: string };
+type JoinRequest = {
+  requestId: string;
+  deviceName: string;
+  securityCode: string;
+  publicKey: string;
+};
+type DisplayFile = {
+  id: string;
+  name: string;
+  relativePath?: string | undefined;
+  size: number;
+};
+type RelayPrompt = {
+  source: "analysis" | "peer";
+  reason: RelaySuggestionReason;
+  peerName?: string;
+};
+const ROUTE_DETAILS = {
+  "local-direct": {
+    label: "Local network — no file data online",
+    detail:
+      "The selected file-transfer path stays on a private or local network.",
+  },
+  direct: {
+    label: "Direct connection — internet may be used",
+    detail:
+      "The browsers are connected directly without TURN, but the browser cannot prove whether this path stays local.",
+  },
+  relayed: {
+    label: "Internet relay — data usage applies",
+    detail:
+      "The encrypted file transfer is passing through the TURN relay because a direct path was unavailable.",
+  },
+  unknown: {
+    label: "Checking file route",
+    detail: "The browser is still determining the selected file-transfer path.",
+  },
+} satisfies Record<TransportKind, { label: string; detail: string }>;
 const RUNNING_PAUSE_STATE: TransferPauseState = {
   paused: false,
   local: false,
@@ -58,14 +108,23 @@ const RUNNING_PAUSE_STATE: TransferPauseState = {
   localReason: undefined,
   remoteReason: undefined,
 };
+const ROOM_CREATION_TIMEOUT_MS = 15_000;
 
-function codeFromPath(): string {
+function pairingFromLocation(): { code: string; senderKey?: string } {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const fragmentCode = fragment.get("room") ?? "";
+  const senderKey = fragment.get("key") ?? undefined;
+  if (/^\d{6}$/u.test(fragmentCode))
+    return senderKey
+      ? { code: fragmentCode, senderKey }
+      : { code: fragmentCode };
   const match = location.pathname.match(/^\/receive\/(\d{6})\/?$/);
-  return match?.[1] ?? "";
+  return { code: match?.[1] ?? "" };
 }
 
 export function App() {
-  const initialCode = codeFromPath();
+  const initialPairing = pairingFromLocation();
+  const initialCode = initialPairing.code;
   const [mode, setMode] = useState<Mode>(initialCode ? "receive" : "home");
   const [deviceName, setDeviceName] = useState(defaultDeviceName);
   const [roomCode, setRoomCode] = useState(initialCode);
@@ -89,6 +148,8 @@ export function App() {
   const [cancelled, setCancelled] = useState(false);
   const [directToFolder, setDirectToFolder] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [relayPrompt, setRelayPrompt] = useState<RelayPrompt>();
+  const [relayResponding, setRelayResponding] = useState(false);
 
   const messageHandlerRef = useRef<(message: ServerMessage) => void>(
     () => undefined,
@@ -96,10 +157,23 @@ export function App() {
   const signalingRef = useRef<SignalingClient | undefined>(undefined);
   const peerRef = useRef<PeerTransfer | undefined>(undefined);
   const peerSetupRef = useRef<Promise<PeerTransfer> | undefined>(undefined);
+  const pairingRef = useRef<PairingKeyAgreement | undefined>(undefined);
+  const pairingSessionRef = useRef<PairingSession | undefined>(undefined);
+  const expectedSenderKeyRef = useRef(initialPairing.senderKey);
+  const peerPublicKeyRef = useRef<string | undefined>(undefined);
+  const signalSendQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const signalReceiveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingSignals = useRef<SignalData[]>([]);
   const filesRef = useRef<File[]>([]);
   const transferActiveRef = useRef(false);
   const pauseStateRef = useRef<TransferPauseState>(RUNNING_PAUSE_STATE);
+  const roomCreationTimerRef = useRef<number | undefined>(undefined);
+  const joinInFlightRef = useRef(false);
+  const approvalInFlightRef = useRef(false);
+  const relayConsentSentRef = useRef(false);
+  const relayPreparedRef = useRef(false);
+  const relayAvailableRef = useRef(false);
+  const [pairingPublicKey, setPairingPublicKey] = useState("");
 
   const lifecycle = useTransferLifecycle(transferActive, (hidden) => {
     peerRef.current?.setPaused("background", hidden);
@@ -115,9 +189,25 @@ export function App() {
     );
   }
 
-  const shareUrl = roomCode ? `${location.origin}/receive/${roomCode}` : "";
+  const shareUrl =
+    roomCode && pairingPublicKey
+      ? `${location.origin}/#room=${roomCode}&key=${pairingPublicKey}`
+      : "";
   const totalSelected = useMemo(
     () => files.reduce((total, file) => total + file.size, 0),
+    [files],
+  );
+  const selectedFileEntries = useMemo<DisplayFile[]>(
+    () =>
+      files.map((file) => {
+        const relativePath = transferRelativePath(file);
+        return {
+          id: relativePath ?? file.name,
+          name: file.name,
+          ...(relativePath ? { relativePath } : {}),
+          size: file.size,
+        };
+      }),
     [files],
   );
   const supportsTransfer =
@@ -126,169 +216,333 @@ export function App() {
 
   const setupPeer = async (
     role: "sender" | "receiver",
+    ice: IceAccess,
   ): Promise<PeerTransfer> => {
     if (peerRef.current) return peerRef.current;
     if (peerSetupRef.current) return peerSetupRef.current;
-    peerSetupRef.current = (async () => {
-      const response = await fetch("/api/ice");
-      if (!response.ok)
-        throw new Error("Could not load connectivity configuration");
-      const { iceServers, reconnectGraceSeconds } = (await response.json()) as {
-        iceServers: IceServerConfig[];
-        reconnectGraceSeconds?: number;
-      };
-      const peer = new PeerTransfer(
-        role,
-        iceServers,
-        {
-          onSignal: (data) =>
-            signalingRef.current!.send({ type: "signal", data }),
-          onRecoveryRequest: () =>
-            signalingRef.current!.send({ type: "request-recovery" }),
-          onStatus: (next) => {
-            setStatus(
-              next === "connected"
-                ? "Secure connection ready"
-                : next === "disconnected" || next === "failed"
-                  ? "Restoring after network change…"
-                  : "Connecting devices…",
-            );
-          },
-          onTransport: setTransport,
-          onManifest: (next) => {
-            setManifest(next);
-            setStatus("Files are ready to receive");
-          },
-          onProgress: (next) => {
-            setProgress(next);
-            if (!pauseStateRef.current.paused) setStatus("Transferring");
-          },
-          onFinalizing: () => setStatus("Verifying and saving complete file…"),
-          onFileSaved: (saved) => {
-            setSavedFiles((current) => [...current, saved]);
-            if (saved.url) startBrowserDownload(saved);
-          },
-          onActiveChange: (active) => {
-            transferActiveRef.current = active;
-            setTransferActive(active);
-            if (!active) setUserPaused(false);
-          },
-          onPauseChange: (next) => {
-            pauseStateRef.current = next;
-            setPauseState(next);
-            if (next.paused) {
-              setStatus(
-                next.remote && !next.local
-                  ? next.remoteReason === "background"
-                    ? "Other device is in the background"
-                    : "Paused on the other device"
-                  : next.localReason === "background"
-                    ? "Paused while this page is in the background"
-                    : "Transfer paused",
-              );
-            } else if (transferActiveRef.current) setStatus("Transferring");
-          },
-          onCancelled: (reason) => {
-            transferActiveRef.current = false;
-            setTransferActive(false);
-            setCancelled(true);
-            setStatus(reason);
-          },
-          onComplete: () => {
-            setComplete(true);
-            transferActiveRef.current = false;
-            setTransferActive(false);
-            setStatus("Transfer complete");
-          },
-          onError: (message) => {
-            setError(message);
-            setStatus("Transfer interrupted");
-          },
+    const setup = (async () => {
+      relayAvailableRef.current = ice.relayAvailable === true;
+      const security = pairingSessionRef.current;
+      if (!security) throw new Error("Secure pairing was not completed");
+      const peer = new PeerTransfer(role, ice, {
+        onSignal: (data) => {
+          const queued = signalSendQueueRef.current.then(async () => {
+            const payload = await security.signals.encrypt(data);
+            await signalingRef.current!.send({ type: "signal", payload });
+          });
+          signalSendQueueRef.current = queued.catch(() => undefined);
+          return queued;
         },
-        reconnectGraceSeconds,
-      );
+        onRecoveryRequest: () =>
+          signalingRef.current!.send({ type: "request-recovery" }),
+        onStatus: (next) => {
+          setStatus(
+            next === "connected"
+              ? "Secure connection ready"
+              : next === "disconnected" || next === "failed"
+                ? "Restoring after network change…"
+                : "Connecting devices…",
+          );
+        },
+        onTransport: setTransport,
+        onRelaySuggested: (reason) => {
+          if (!relayAvailableRef.current) return;
+          if (relayConsentSentRef.current || relayPreparedRef.current) return;
+          setRelayPrompt(
+            (current) => current ?? { source: "analysis", reason },
+          );
+        },
+        onManifest: (next) => {
+          setManifest(next);
+          setStatus("Files are ready to receive");
+        },
+        onProgress: (next) => {
+          setProgress(next);
+          if (!pauseStateRef.current.paused) setStatus("Transferring");
+        },
+        onFinalizing: () => setStatus("Verifying and saving complete file…"),
+        onFileSaved: (saved) => {
+          setSavedFiles((current) => [...current, saved]);
+          if (saved.url) startBrowserDownload(saved);
+        },
+        onActiveChange: (active) => {
+          transferActiveRef.current = active;
+          setTransferActive(active);
+          if (!active) setUserPaused(false);
+        },
+        onPauseChange: (next) => {
+          pauseStateRef.current = next;
+          setPauseState(next);
+          if (next.paused) {
+            setStatus(
+              next.remote && !next.local
+                ? next.remoteReason === "background"
+                  ? "Other device is in the background"
+                  : "Paused on the other device"
+                : next.localReason === "background"
+                  ? "Paused while this page is in the background"
+                  : "Transfer paused",
+            );
+          } else if (transferActiveRef.current) setStatus("Transferring");
+        },
+        onCancelled: (reason) => {
+          transferActiveRef.current = false;
+          setTransferActive(false);
+          setCancelled(true);
+          setStatus(reason);
+        },
+        onComplete: () => {
+          setComplete(true);
+          transferActiveRef.current = false;
+          setTransferActive(false);
+          setStatus("Transfer complete");
+        },
+        onError: (message) => {
+          setError(message);
+          setStatus("Transfer interrupted");
+        },
+      });
       peerRef.current = peer;
       for (const signal of pendingSignals.current.splice(0))
         await peer.handleSignal(signal);
       return peer;
     })();
-    return peerSetupRef.current;
+    peerSetupRef.current = setup;
+    try {
+      return await setup;
+    } catch (error) {
+      if (peerSetupRef.current === setup) peerSetupRef.current = undefined;
+      throw error;
+    }
+  };
+
+  const finishRoomCreation = () => {
+    if (roomCreationTimerRef.current)
+      window.clearTimeout(roomCreationTimerRef.current);
+    roomCreationTimerRef.current = undefined;
+  };
+
+  const abandonRoomCreation = (message: string, resetSession = false) => {
+    finishRoomCreation();
+    filesRef.current = [];
+    setFiles([]);
+    setMode("home");
+    setStatus("Ready");
+    setError(message);
+    if (resetSession) signalingRef.current?.resetSession();
   };
 
   messageHandlerRef.current = (message) => {
-    switch (message.type) {
-      case "room-created":
-        setRoomCode(message.code);
-        setStatus("Waiting for a receiver");
-        history.replaceState(null, "", `/send/${message.code}`);
-        break;
-      case "join-pending":
-        setPairPhrase(message.phrase);
-        setStatus("Waiting for sender approval");
-        break;
-      case "join-request":
-        setRequest({
-          requestId: message.requestId,
-          deviceName: message.deviceName,
-          phrase: message.phrase,
-        });
-        setStatus("Receiver is asking to connect");
-        break;
-      case "peer-approved":
-        setRequest(undefined);
-        setPeerName(message.peerName);
-        setStatus("Connecting devices…");
-        void setupPeer(message.role)
-          .then((peer) =>
-            message.role === "sender"
-              ? peer.startSender(filesRef.current)
-              : undefined,
+    void (async () => {
+      switch (message.type) {
+        case "room-created":
+          finishRoomCreation();
+          setRoomCode(message.code);
+          setStatus("Waiting for a receiver");
+          history.replaceState(null, "", `/send/${message.code}`);
+          break;
+        case "join-pending":
+          joinInFlightRef.current = false;
+          if (
+            expectedSenderKeyRef.current &&
+            expectedSenderKeyRef.current !== message.senderPublicKey
           )
-          .catch((reason: unknown) =>
-            setError(
-              reason instanceof Error
-                ? reason.message
-                : "Could not start peer connection",
+            throw new Error(
+              "The sender security key does not match the scanned link",
+            );
+          if (!pairingRef.current)
+            throw new Error("Secure pairing was not initialized");
+          peerPublicKeyRef.current = message.senderPublicKey;
+          pairingSessionRef.current = await pairingRef.current.establish(
+            roomCode,
+            message.senderPublicKey,
+            "receiver",
+          );
+          setPairPhrase(
+            await pairingRef.current.securityCode(
+              roomCode,
+              message.senderPublicKey,
+              "receiver",
             ),
           );
-        break;
-      case "signal": {
-        const signal = message.data as SignalData;
-        if (peerRef.current) void peerRef.current.handleSignal(signal);
-        else pendingSignals.current.push(signal);
-        break;
-      }
-      case "peer-left":
-      case "join-rejected":
-        peerRef.current?.cancel(message.reason);
-        setError(message.reason);
-        setStatus("Session ended");
-        break;
-      case "error":
-        if (message.code === "PEER_OFFLINE" && transferActiveRef.current) {
-          setStatus("Waiting for the other device to reconnect…");
+          setStatus("Waiting for sender approval");
+          break;
+        case "join-request":
+          approvalInFlightRef.current = false;
+          if (!pairingRef.current)
+            throw new Error("Secure pairing was not initialized");
+          setRequest({
+            requestId: message.requestId,
+            deviceName: message.deviceName,
+            securityCode: await pairingRef.current.securityCode(
+              roomCode,
+              message.receiverPublicKey,
+              "sender",
+            ),
+            publicKey: message.receiverPublicKey,
+          });
+          setStatus("Receiver is asking to connect");
+          break;
+        case "peer-approved":
+          approvalInFlightRef.current = false;
+          if (
+            peerPublicKeyRef.current &&
+            peerPublicKeyRef.current !== message.peerPublicKey
+          )
+            throw new Error("The approved peer security key changed");
+          peerPublicKeyRef.current = message.peerPublicKey;
+          if (!pairingSessionRef.current) {
+            if (!pairingRef.current)
+              throw new Error("Secure pairing was not initialized");
+            pairingSessionRef.current = await pairingRef.current.establish(
+              roomCode,
+              message.peerPublicKey,
+              message.role,
+            );
+          }
+          setRequest(undefined);
+          setPeerName(message.peerName);
+          setStatus("Connecting devices…");
+          void setupPeer(message.role, message.ice)
+            .then((peer) =>
+              message.role === "sender"
+                ? peer.startSender(filesRef.current)
+                : undefined,
+            )
+            .catch((reason: unknown) =>
+              setError(
+                reason instanceof Error
+                  ? reason.message
+                  : "Could not start peer connection",
+              ),
+            );
+          break;
+        case "signal": {
+          const security = pairingSessionRef.current;
+          if (!security) throw new Error("Secure signaling is not initialized");
+          const queued = signalReceiveQueueRef.current.then(async () => {
+            const signal = await security.signals.decrypt(message.payload);
+            if (peerRef.current) await peerRef.current.handleSignal(signal);
+            else pendingSignals.current.push(signal);
+          });
+          signalReceiveQueueRef.current = queued.catch(() => undefined);
+          await queued;
+          break;
+        }
+        case "peer-left":
+        case "join-rejected":
+          peerRef.current?.cancel(message.reason);
+          setError(message.reason);
+          setStatus("Session ended");
+          break;
+        case "error":
+          joinInFlightRef.current = false;
+          approvalInFlightRef.current = false;
+          if (message.code === "PEER_OFFLINE" && transferActiveRef.current) {
+            setStatus("Waiting for the other device to reconnect…");
+            peerRef.current?.recover();
+          } else if (roomCreationTimerRef.current) {
+            abandonRoomCreation(message.message, true);
+          } else setError(message.message);
+          break;
+        case "resumed":
+          if (
+            !peerRef.current &&
+            message.peerName &&
+            message.peerPublicKey &&
+            message.ice
+          ) {
+            if (
+              peerPublicKeyRef.current &&
+              peerPublicKeyRef.current !== message.peerPublicKey
+            )
+              throw new Error("The resumed peer security key changed");
+            peerPublicKeyRef.current = message.peerPublicKey;
+            if (!pairingSessionRef.current) {
+              if (!pairingRef.current)
+                throw new Error("Secure pairing was not initialized");
+              pairingSessionRef.current = await pairingRef.current.establish(
+                roomCode,
+                message.peerPublicKey,
+                message.role,
+              );
+            }
+            setPeerName(message.peerName);
+            const peer = await setupPeer(message.role, message.ice);
+            if (message.role === "sender")
+              await peer.startSender(filesRef.current);
+          }
+          setStatus(
+            message.peerConnected
+              ? "Session restored"
+              : "Waiting for the other device",
+          );
+          if (message.peerConnected) peerRef.current?.recover();
+          break;
+        case "peer-online":
+          setStatus("Other device reconnected. Restoring transfer…");
           peerRef.current?.recover();
-        } else setError(message.message);
-        break;
-      case "resumed":
-        setStatus(
-          message.peerConnected
-            ? "Session restored"
-            : "Waiting for the other device",
-        );
-        if (message.peerConnected) peerRef.current?.recover();
-        break;
-      case "peer-online":
-        setStatus("Other device reconnected. Restoring transfer…");
-        peerRef.current?.recover();
-        break;
-      case "recovery-requested":
-        setStatus("Other device requested reconnection");
-        peerRef.current?.recover(true);
-        break;
-      case "pong":
-        break;
-    }
+          break;
+        case "recovery-requested":
+          setStatus("Other device requested reconnection");
+          peerRef.current?.recover(true);
+          break;
+        case "relay-requested":
+          if (!relayAvailableRef.current) break;
+          if (relayConsentSentRef.current || relayPreparedRef.current) break;
+          setRelayResponding(false);
+          setRelayPrompt({
+            source: "peer",
+            reason: "unavailable",
+            peerName: message.peerName,
+          });
+          break;
+        case "relay-preparing":
+          if (!relayAvailableRef.current) break;
+          if (!peerRef.current)
+            throw new Error("The peer connection is not ready for relay");
+          peerRef.current.prepareRelay(message.ice);
+          relayPreparedRef.current = true;
+          setRelayPrompt(undefined);
+          setRelayResponding(false);
+          setStatus("Preparing encrypted relayâ€¦");
+          await signalingRef.current!.send({ type: "relay-ready" });
+          break;
+        case "relay-switch":
+          if (!relayAvailableRef.current) break;
+          if (!peerRef.current)
+            throw new Error("The peer connection is not ready for relay");
+          setRelayPrompt(undefined);
+          setRelayResponding(false);
+          setTransport("unknown");
+          setStatus("Switching to encrypted relayâ€¦");
+          await peerRef.current.switchToRelay();
+          break;
+        case "relay-declined":
+          if (!relayAvailableRef.current) break;
+          relayConsentSentRef.current = false;
+          relayPreparedRef.current = false;
+          setRelayPrompt(undefined);
+          setRelayResponding(false);
+          setStatus(
+            transferActiveRef.current
+              ? "Continuing direct transfer"
+              : "Continuing direct connection",
+          );
+          break;
+        case "pong":
+          break;
+      }
+    })().catch((reason: unknown) => {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "Secure pairing could not be completed",
+      );
+      setStatus("Session ended");
+      peerRef.current?.cancel("Secure pairing failed");
+      signalingRef.current?.resetSession();
+    });
   };
 
   useEffect(() => {
@@ -299,6 +553,7 @@ export function App() {
     });
     return () => {
       active = false;
+      finishRoomCreation();
       peerRef.current?.close();
       signalingRef.current?.close();
     };
@@ -323,8 +578,18 @@ export function App() {
 
   const beginSend = async (selected: File[]) => {
     if (selected.length === 0) return;
-    if (selected.length > 100) {
-      setError("Choose 100 files or fewer per transfer");
+    if (selected.length > MAX_TRANSFER_FILES) {
+      setError(`Choose ${MAX_TRANSFER_FILES} files or fewer per transfer`);
+      return;
+    }
+    try {
+      for (const file of selected) transferRelativePath(file);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "The selected folder contains an unsupported path",
+      );
       return;
     }
     filesRef.current = selected;
@@ -332,54 +597,91 @@ export function App() {
     setMode("send");
     setError("");
     setStatus("Creating secure room…");
+    finishRoomCreation();
+    roomCreationTimerRef.current = window.setTimeout(
+      () =>
+        abandonRoomCreation(
+          "Room creation timed out. Check the connection and choose the file again.",
+          true,
+        ),
+      ROOM_CREATION_TIMEOUT_MS,
+    );
     try {
-      await signalingRef.current?.send({ type: "create-room", deviceName });
+      const pairing = await PairingKeyAgreement.create();
+      pairingRef.current = pairing;
+      setPairingPublicKey(pairing.publicKey());
+      await signalingRef.current?.send({
+        type: "create-room",
+        deviceName,
+        publicKey: pairing.publicKey(),
+      });
     } catch (reason) {
-      setError(
+      abandonRoomCreation(
         reason instanceof Error ? reason.message : "Could not create room",
       );
     }
   };
 
   const joinRoom = async () => {
+    if (joinInFlightRef.current) return;
     if (!validRoomCode(roomCode))
       return setError("Enter a six-digit room code");
+    joinInFlightRef.current = true;
     setMode("receive");
     setError("");
     setStatus("Requesting access…");
-    history.replaceState(null, "", `/receive/${roomCode}`);
+    history.replaceState(null, "", `/#room=${roomCode}`);
     try {
+      const pairing = await PairingKeyAgreement.create();
+      pairingRef.current = pairing;
+      setPairingPublicKey(pairing.publicKey());
       await signalingRef.current?.send({
         type: "join-room",
         code: roomCode,
         deviceName,
+        publicKey: pairing.publicKey(),
       });
     } catch (reason) {
+      joinInFlightRef.current = false;
       setError(
         reason instanceof Error ? reason.message : "Could not join room",
       );
     }
   };
 
-  const approve = (approved: boolean) => {
-    if (!request) return;
-    void signalingRef.current?.send({
-      type: "approve-join",
-      requestId: request.requestId,
-      approved,
-    });
-    if (!approved) setRequest(undefined);
+  const approve = async (approved: boolean) => {
+    if (!request || approvalInFlightRef.current) return;
+    approvalInFlightRef.current = true;
+    try {
+      if (approved) {
+        if (!pairingRef.current)
+          throw new Error("Secure pairing was not initialized");
+        peerPublicKeyRef.current = request.publicKey;
+        pairingSessionRef.current = await pairingRef.current.establish(
+          roomCode,
+          request.publicKey,
+          "sender",
+        );
+      }
+      await signalingRef.current?.send({
+        type: "approve-join",
+        requestId: request.requestId,
+        approved,
+      });
+      if (!approved) setRequest(undefined);
+    } catch (reason) {
+      approvalInFlightRef.current = false;
+      setError(
+        reason instanceof Error ? reason.message : "Could not approve receiver",
+      );
+    }
   };
 
   const receiveFiles = async (destination: "folder" | "browser") => {
     if (!manifest || !peerRef.current) return;
     setError("");
     try {
-      const selected = await createReceiveSink(
-        manifest.transferId,
-        destination,
-        manifest.totalBytes,
-      );
+      const selected = await createReceiveSink(manifest, destination);
       setDirectToFolder(selected.directToFolder);
       peerRef.current.accept(selected.sink);
       setStatus("Starting transfer…");
@@ -414,6 +716,37 @@ export function App() {
     peerRef.current.cancel(reason);
   };
 
+  const chooseRelay = async (approved: boolean) => {
+    const prompt = relayPrompt;
+    if (!relayAvailableRef.current || !prompt || relayResponding) return;
+    setRelayResponding(true);
+    setError("");
+    try {
+      if (approved || prompt.source === "peer")
+        await signalingRef.current!.send({
+          type: "relay-choice",
+          approved,
+        });
+      relayConsentSentRef.current = approved;
+      setRelayPrompt(undefined);
+      setStatus(
+        approved
+          ? "Waiting for the other device to approve relayâ€¦"
+          : transferActiveRef.current
+            ? "Continuing direct transfer"
+            : "Continuing direct connection",
+      );
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "Could not update the file route",
+      );
+    } finally {
+      setRelayResponding(false);
+    }
+  };
+
   const goHome = () => {
     peerRef.current?.cancel("Session closed");
     location.href = "/";
@@ -434,6 +767,17 @@ export function App() {
     );
   }
 
+  const receivedFolderNames = transferFolderNames(manifest?.files ?? []);
+  const receivesFolders = receivedFolderNames.length > 0;
+  const receivedFolderTarget =
+    receivedFolderNames.length === 1
+      ? `“${receivedFolderNames[0]}”`
+      : `${receivedFolderNames.length} folders`;
+  const receivedFolderDescription =
+    receivedFolderNames.length === 1
+      ? `the ${receivedFolderTarget} folder`
+      : receivedFolderTarget;
+
   return (
     <Shell connected={signalingConnected}>
       {mode === "home" && (
@@ -445,6 +789,7 @@ export function App() {
           deviceName={deviceName}
           setDeviceName={setDeviceName}
           onFiles={(selected) => void beginSend(selected)}
+          onSelectionError={setError}
           onJoin={() => void joinRoom()}
           dragging={dragging}
           setDragging={setDragging}
@@ -455,7 +800,7 @@ export function App() {
         <TransferShell
           title="Send files"
           onBack={goHome}
-          status={status}
+          status={complete ? "Transfer complete" : status}
           error={error}
         >
           {!roomCode ? (
@@ -503,32 +848,35 @@ export function App() {
                     <h2>Is this your other device?</h2>
                     <p>
                       <strong>{request.deviceName}</strong> is showing the
-                      phrase:
+                      security code:
                     </p>
-                    <div className="phrase">{request.phrase}</div>
+                    <div className="phrase">{request.securityCode}</div>
                   </div>
                   <div className="approval-actions">
                     <button
                       className="button secondary"
-                      onClick={() => approve(false)}
+                      onClick={() => void approve(false)}
                     >
                       <X size={17} /> Deny
                     </button>
                     <button
                       className="button primary"
-                      onClick={() => approve(true)}
+                      onClick={() => void approve(true)}
                     >
                       <Check size={17} /> Approve
                     </button>
                   </div>
                 </section>
               )}
+              {relayPrompt && (
+                <RelayChoice
+                  prompt={relayPrompt}
+                  busy={relayResponding}
+                  onChoose={(approved) => void chooseRelay(approved)}
+                />
+              )}
               <TransferOverview
-                files={files.map((file) => ({
-                  id: file.name,
-                  name: file.name,
-                  size: file.size,
-                }))}
+                files={selectedFileEntries}
                 totalBytes={totalSelected}
                 progress={progress}
                 complete={complete}
@@ -551,9 +899,16 @@ export function App() {
         <TransferShell
           title="Receive files"
           onBack={goHome}
-          status={status}
+          status={complete ? "Transfer complete" : status}
           error={error}
         >
+          {relayPrompt && (
+            <RelayChoice
+              prompt={relayPrompt}
+              busy={relayResponding}
+              onChoose={(approved) => void chooseRelay(approved)}
+            />
+          )}
           {!pairPhrase && !peerName ? (
             <section className="join-card card">
               <div className="join-icon">
@@ -604,8 +959,8 @@ export function App() {
               <span className="eyebrow">Confirm on the sender</span>
               <h1>{pairPhrase}</h1>
               <p>
-                Check that this exact phrase appears on the sending device, then
-                approve the request there.
+                Check that this exact security code appears on the sending
+                device, then approve the request there.
               </p>
             </section>
           ) : manifest && !progress && !complete ? (
@@ -622,21 +977,51 @@ export function App() {
               </div>
               <FileList files={manifest.files} />
               <div className="storage-note">
-                <ArrowDownToLine size={18} />
-                <span>
-                  Files stream through SHA-256 verification. Only complete,
-                  verified files are finalized in your browser&apos;s normal
-                  Downloads location.
-                </span>
+                {receivesFolders ? (
+                  <>
+                    <FolderDown size={18} />
+                    <span>
+                      Choose a destination. TransferAnywhere will create{" "}
+                      {receivedFolderDescription} there, preserve its structure,
+                      and save only complete, verified files.
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowDownToLine size={18} />
+                    <span>
+                      Files stream through SHA-256 verification. Only complete,
+                      verified files are finalized in your browser&apos;s normal
+                      Downloads location.
+                    </span>
+                  </>
+                )}
               </div>
               <div className="manifest-actions">
-                <button
-                  className="button primary wide"
-                  onClick={() => void receiveFiles("browser")}
-                >
-                  Receive to Downloads <ArrowDownToLine size={18} />
-                </button>
-                {window.showDirectoryPicker && (
+                {receivesFolders ? (
+                  window.showDirectoryPicker ? (
+                    <button
+                      className="button primary wide"
+                      onClick={() => void receiveFiles("folder")}
+                    >
+                      Choose location and create {receivedFolderTarget}{" "}
+                      <FolderDown size={18} />
+                    </button>
+                  ) : (
+                    <div className="storage-note">
+                      This browser cannot create received folders. Open this
+                      transfer in a current version of Chrome or Edge.
+                    </div>
+                  )
+                ) : (
+                  <button
+                    className="button primary wide"
+                    onClick={() => void receiveFiles("browser")}
+                  >
+                    Receive to Downloads <ArrowDownToLine size={18} />
+                  </button>
+                )}
+                {!receivesFolders && window.showDirectoryPicker && (
                   <button
                     className="button secondary wide"
                     onClick={() => void receiveFiles("folder")}
@@ -697,8 +1082,8 @@ function Shell({
       </header>
       <main>{children}</main>
       <footer>
-        <LockKeyhole size={14} /> Peer-to-peer and encrypted. File contents
-        never touch our server.
+        <LockKeyhole size={14} /> Direct and encrypted peer-to-peer. TURN relay
+        is currently disabled.
       </footer>
     </div>
   );
@@ -710,6 +1095,7 @@ function Home(props: {
   deviceName: string;
   setDeviceName: (value: string) => void;
   onFiles: (files: File[]) => void;
+  onSelectionError: (message: string) => void;
   onJoin: () => void;
   dragging: boolean;
   setDragging: (value: boolean) => void;
@@ -737,8 +1123,15 @@ function Home(props: {
     event.preventDefault();
     dragDepth.current = 0;
     props.setDragging(false);
-    const dropped = [...event.dataTransfer.files];
-    if (dropped.length > 0) props.onFiles(dropped);
+    void filesFromDrop(event.dataTransfer)
+      .then(props.onFiles)
+      .catch((reason: unknown) =>
+        props.onSelectionError(
+          reason instanceof FileSelectionError || reason instanceof Error
+            ? reason.message
+            : "Could not read the selected folder",
+        ),
+      );
   };
 
   return (
@@ -788,20 +1181,41 @@ function Home(props: {
           </div>
           <span className="eyebrow">Send files</span>
           <h2>
-            {props.dragging ? "Drop to start" : "Drag and drop files here"}
+            {props.dragging
+              ? "Drop to start"
+              : "Drag and drop files or folders here"}
           </h2>
-          <p>Any file type, up to 100 files per transfer.</p>
-          <label className="button primary native-file-picker">
-            Choose files <UploadCloud size={17} />
-            <input
-              aria-label="Choose files to send"
-              type="file"
-              multiple
-              onChange={(event) =>
-                props.onFiles([...(event.target.files ?? [])])
-              }
-            />
-          </label>
+          <p>Any file type, up to {MAX_TRANSFER_FILES} files per transfer.</p>
+          <div className="picker-actions">
+            <label className="button primary native-file-picker">
+              Choose files <UploadCloud size={17} />
+              <input
+                aria-label="Choose files to send"
+                type="file"
+                multiple
+                onChange={(event) => {
+                  const selected = [...(event.currentTarget.files ?? [])];
+                  event.currentTarget.value = "";
+                  if (selected.length > 0) props.onFiles(selected);
+                }}
+              />
+            </label>
+            <label className="button secondary native-file-picker">
+              Choose folder <FolderUp size={17} />
+              <input
+                aria-label="Choose a folder to send"
+                type="file"
+                multiple
+                {...{ webkitdirectory: "", directory: "" }}
+                onChange={(event) => {
+                  const selected = [...(event.currentTarget.files ?? [])];
+                  event.currentTarget.value = "";
+                  if (selected.length > 0) props.onFiles(selected);
+                }}
+              />
+            </label>
+          </div>
+          {props.error && <p className="inline-error">{props.error}</p>}
           <small>
             Nothing leaves this device until you approve a receiver.
           </small>
@@ -905,8 +1319,55 @@ function LoadingPanel({ label }: { label: string }) {
   );
 }
 
+function RelayChoice({
+  prompt,
+  busy,
+  onChoose,
+}: {
+  prompt: RelayPrompt;
+  busy: boolean;
+  onChoose: (approved: boolean) => void;
+}) {
+  const peerRequested = prompt.source === "peer";
+  return (
+    <section className="relay-choice card" aria-live="polite">
+      <div className="relay-choice-copy">
+        <span className="eyebrow">Direct route needs help</span>
+        <h2>
+          {peerRequested
+            ? `${prompt.peerName ?? "The other device"} suggests an encrypted relay`
+            : prompt.reason === "stalled"
+              ? "The direct transfer stopped making progress"
+              : "The direct connection could not be established reliably"}
+        </h2>
+        <p>
+          A TURN relay can pass restrictive networks. File data remains
+          end-to-end encrypted and is not stored, but it will travel through our
+          relay and use internet data on both devices.
+        </p>
+      </div>
+      <div className="relay-choice-actions">
+        <button
+          className="button secondary"
+          disabled={busy}
+          onClick={() => onChoose(false)}
+        >
+          Keep trying direct
+        </button>
+        <button
+          className="button primary"
+          disabled={busy}
+          onClick={() => onChoose(true)}
+        >
+          Try encrypted relay
+        </button>
+      </div>
+    </section>
+  );
+}
+
 function TransferOverview(props: {
-  files: { id: string; name: string; size: number }[];
+  files: DisplayFile[];
   totalBytes: number;
   progress?: TransferProgress | undefined;
   complete: boolean;
@@ -932,29 +1393,7 @@ function TransferOverview(props: {
     : props.progress && props.totalBytes
       ? Math.min(100, (props.progress.totalBytes / props.totalBytes) * 100)
       : 0;
-  const route = {
-    "local-direct": {
-      label: "Local network — no file data online",
-      detail:
-        "The selected file-transfer path stays on a private or local network.",
-    },
-    direct: {
-      label: "Direct connection — internet may be used",
-      detail:
-        "The browsers are connected directly without TURN, but the browser cannot prove whether this path stays local.",
-    },
-    relayed: {
-      label: "Internet relay — data usage applies",
-      detail:
-        "The encrypted file transfer is passing through the TURN relay because a direct path was unavailable.",
-    },
-    unknown: {
-      label: "Checking file route",
-      detail:
-        "The browser is still determining the selected file-transfer path.",
-    },
-  } satisfies Record<TransportKind, { label: string; detail: string }>;
-  const transport = route[props.transport];
+  const transport = ROUTE_DETAILS[props.transport];
   const slowThreshold =
     props.transport === "relayed" ? 2 * 1024 * 1024 : 5 * 1024 * 1024;
   const slowTransfer = Boolean(
@@ -1108,26 +1547,30 @@ function TransferOverview(props: {
   );
 }
 
-function FileList({
+const FileList = memo(function FileList({
   files,
   savedFiles = [],
   directToFolder = false,
 }: {
-  files: { id: string; name: string; size: number }[];
+  files: DisplayFile[];
   savedFiles?: SavedFile[] | undefined;
   directToFolder?: boolean | undefined;
 }) {
+  const savedById = useMemo(
+    () => new Map(savedFiles.map((file) => [file.fileId, file])),
+    [savedFiles],
+  );
   return (
     <div className="file-list">
       {files.map((file) => {
-        const saved = savedFiles.find((item) => item.fileId === file.id);
+        const saved = savedById.get(file.id);
         return (
           <div className="file-row" key={file.id}>
             <div className="file-icon">
               <File size={19} />
             </div>
             <div className="file-name">
-              <strong>{file.name}</strong>
+              <strong>{file.relativePath ?? file.name}</strong>
               <span>{formatBytes(file.size)}</span>
             </div>
             {saved?.url ? (
@@ -1146,4 +1589,4 @@ function FileList({
       })}
     </div>
   );
-}
+});

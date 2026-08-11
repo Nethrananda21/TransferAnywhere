@@ -4,11 +4,13 @@ import {
   cleanupStaleTransfers,
   createReceiveSink,
   safeName,
-  StreamingDownloadSink,
   TransactionalSink,
 } from "./storage.js";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 class MemoryFileHandle {
   readonly kind = "file" as const;
@@ -113,6 +115,33 @@ const transferFile: TransferFile = {
 };
 
 describe("TransactionalSink", () => {
+  it("preserves a safe relative folder path after verification", async () => {
+    const root = new MemoryDirectory("root");
+    const destination = new MemoryDirectory("downloads");
+    const sink = new TransactionalSink(
+      "folder-transfer",
+      destination as unknown as FileSystemDirectoryHandle,
+      async () => root as unknown as FileSystemDirectoryHandle,
+    );
+    const nestedFile = {
+      ...transferFile,
+      relativePath: "project/docs/report.bin",
+    };
+
+    await sink.open(nestedFile, 0);
+    await sink.write(nestedFile.id, new Uint8Array(8));
+    const saved = await sink.close(nestedFile);
+    await sink.finish();
+
+    expect(saved.name).toBe("project/docs/report.bin");
+    expect(
+      destination.directories
+        .get("project")
+        ?.directories.get("docs")
+        ?.files.get("report.bin")?.data.byteLength,
+    ).toBe(8);
+  });
+
   it("never creates a user-visible file for an incomplete transfer and removes staging on abort", async () => {
     const root = new MemoryDirectory("root");
     const destination = new MemoryDirectory("downloads");
@@ -167,6 +196,58 @@ describe("TransactionalSink", () => {
     expect(root.directories.has("transfer-complete-transfer")).toBe(false);
   });
 
+  it("never exposes a partially received browser download", async () => {
+    const root = new MemoryDirectory("root");
+    const file: TransferFile = {
+      ...transferFile,
+      id: "stopped-browser-file",
+      size: 16 * 1024 * 1024,
+    };
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:completed-file");
+    const sink = new TransactionalSink(
+      "stopped-browser-transfer",
+      undefined,
+      async () => root as unknown as FileSystemDirectoryHandle,
+    );
+
+    await sink.open(file, 0);
+    await sink.write(file.id, new Uint8Array(12 * 1024 * 1024));
+
+    expect(createObjectURL).not.toHaveBeenCalled();
+    await sink.abort();
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(root.directories.has("transfer-stopped-browser-transfer")).toBe(
+      false,
+    );
+  });
+
+  it("exposes a browser download only after all bytes are staged", async () => {
+    const root = new MemoryDirectory("root");
+    const file: TransferFile = {
+      ...transferFile,
+      id: "completed-browser-file",
+      size: 16 * 1024 * 1024,
+    };
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:completed-file");
+    const sink = new TransactionalSink(
+      "completed-browser-transfer",
+      undefined,
+      async () => root as unknown as FileSystemDirectoryHandle,
+    );
+
+    await sink.open(file, 0);
+    await sink.write(file.id, new Uint8Array(file.size));
+    expect(createObjectURL).not.toHaveBeenCalled();
+
+    const saved = await sink.close(file);
+    expect(createObjectURL).toHaveBeenCalledOnce();
+    expect(saved.url).toBe("blob:completed-file");
+  });
+
   it("uses Windows-compatible names for reserved devices and trailing dots", () => {
     expect(safeName("CON.txt")).toBe("_CON.txt");
     expect(safeName("LPT9")).toBe("_LPT9");
@@ -202,7 +283,7 @@ describe("TransactionalSink", () => {
     expect(root.directories.has("transfer-recent")).toBe(true);
   });
 
-  it("continues when the browser cannot estimate temporary storage", async () => {
+  it("uses transactional staging for browser downloads", async () => {
     vi.stubGlobal("navigator", {
       storage: {
         getDirectory: async () =>
@@ -214,66 +295,75 @@ describe("TransactionalSink", () => {
       },
     });
 
-    const result = await createReceiveSink("private-mode", "browser", 1024);
+    const result = await createReceiveSink(
+      {
+        transferId: "8f91e4e2-20e6-49f0-9f89-4c21491d3cb8",
+        files: [{ ...transferFile, size: 1024 }],
+        totalBytes: 1024,
+      },
+      "browser",
+    );
 
     expect(result.directToFolder).toBe(false);
     expect(result.sink).toBeInstanceOf(TransactionalSink);
   });
-});
 
-describe("StreamingDownloadSink", () => {
-  it("streams bytes through the download bridge without origin storage", async () => {
-    const received: number[] = [];
-    const started: { url?: string; name?: string } = {};
-    let workerPort: MessagePort | undefined;
-    const worker = {
-      postMessage: (
-        _message: unknown,
-        transfer: readonly Transferable[] = [],
-      ) => {
-        workerPort = transfer[0] as MessagePort;
-        workerPort.onmessage = (event: MessageEvent) => {
-          const message = event.data as {
-            type: string;
-            sequence?: number;
-            buffer?: ArrayBuffer;
-            offset?: number;
-            length?: number;
-          };
-          if (message.type === "chunk" && message.buffer) {
-            received.push(
-              ...new Uint8Array(message.buffer, message.offset, message.length),
-            );
-            workerPort?.postMessage({
-              type: "ack",
-              sequence: message.sequence,
-            });
-          } else if (message.type === "end") {
-            workerPort?.postMessage({ type: "closed" });
-          }
-        };
-        workerPort.start();
-        workerPort.postMessage({ type: "prepared" });
+  it("requires a chosen destination for folder manifests", async () => {
+    const folderManifest = {
+      transferId: "c4021c40-d640-485a-8404-41d42ccc8d9c",
+      files: [
+        {
+          ...transferFile,
+          relativePath: "Django/report.bin",
+        },
+      ],
+      totalBytes: transferFile.size,
+    };
+
+    await expect(createReceiveSink(folderManifest, "browser")).rejects.toThrow(
+      "Choose a destination folder",
+    );
+  });
+
+  it("creates the selected top-level folder inside the receiver's chosen destination", async () => {
+    const root = new MemoryDirectory("private-storage");
+    const destination = new MemoryDirectory("chosen-location");
+    vi.stubGlobal("window", {
+      showDirectoryPicker: vi.fn(async () =>
+        Promise.resolve(destination as unknown as FileSystemDirectoryHandle),
+      ),
+    });
+    vi.stubGlobal("navigator", {
+      storage: {
+        getDirectory: async () => root as unknown as FileSystemDirectoryHandle,
+        estimate: async () => ({ quota: 1024, usage: 0 }),
+        persist: async () => true,
       },
-    } as unknown as ServiceWorker;
-    const sink = new StreamingDownloadSink(
-      "stream-test",
-      async () => worker,
-      (url, name) => {
-        started.url = url;
-        started.name = name;
-        workerPort?.postMessage({ type: "ready" });
+    });
+    const folderFile = {
+      ...transferFile,
+      relativePath: "Django/app/report.bin",
+    };
+    const result = await createReceiveSink(
+      {
+        transferId: "e82d57b2-0638-4dfc-a362-008661094444",
+        files: [folderFile],
+        totalBytes: folderFile.size,
       },
+      "folder",
     );
 
-    await sink.open(transferFile, 0);
-    await sink.write(transferFile.id, new Uint8Array([1, 2, 3, 4]));
-    await sink.write(transferFile.id, new Uint8Array([5, 6, 7, 8]));
-    const saved = await sink.close(transferFile);
+    await result.sink.open(folderFile, 0);
+    await result.sink.write(folderFile.id, new Uint8Array(folderFile.size));
+    await result.sink.close(folderFile);
+    await result.sink.finish();
 
-    expect(started.name).toBe(transferFile.name);
-    expect(started.url).toContain("/__transfer_download__/");
-    expect(received).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(saved).toEqual({ fileId: transferFile.id, name: transferFile.name });
+    expect(result.directToFolder).toBe(true);
+    expect(
+      destination.directories
+        .get("Django")
+        ?.directories.get("app")
+        ?.files.get("report.bin")?.data.byteLength,
+    ).toBe(folderFile.size);
   });
 });

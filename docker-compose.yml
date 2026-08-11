@@ -1,19 +1,28 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      target: app-runtime
+    deploy:
+      replicas: 2
     restart: unless-stopped
     environment:
       NODE_ENV: production
       REDIS_URL: redis://redis:6379
       PUBLIC_URL: ${PUBLIC_URL}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
-      STUN_URLS: ${STUN_URLS:-stun:stun.l.google.com:19302}
+      STUN_URLS: ${STUN_URLS:-stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302,stun:stun2.l.google.com:19302}
+      TURN_ENABLED: ${TURN_ENABLED:-false}
       TURN_URLS: ${TURN_URLS}
       TURN_SECRET: ${TURN_SECRET}
       ROOM_TTL_SECONDS: ${ROOM_TTL_SECONDS:-600}
       JOIN_ATTEMPTS_PER_MINUTE: ${JOIN_ATTEMPTS_PER_MINUTE:-20}
       CREATE_ATTEMPTS_PER_MINUTE: ${CREATE_ATTEMPTS_PER_MINUTE:-10}
       PEER_RECONNECT_GRACE_SECONDS: ${PEER_RECONNECT_GRACE_SECONDS:-120}
+      PENDING_APPROVAL_SECONDS: ${PENDING_APPROVAL_SECONDS:-60}
+      WS_MESSAGES_PER_MINUTE: ${WS_MESSAGES_PER_MINUTE:-240}
+      WS_CONNECTIONS_PER_IP: ${WS_CONNECTIONS_PER_IP:-256}
+      WS_MAX_CONNECTIONS: ${WS_MAX_CONNECTIONS:-20000}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       redis:
@@ -32,9 +41,14 @@ services:
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/tmp]
+    stop_grace_period: 15s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
 
   redis:
-    image: redis:8.2-alpine
+    image: redis:8.8-alpine
     restart: unless-stopped
     command:
       [
@@ -42,11 +56,13 @@ services:
         "--save",
         "",
         "--appendonly",
-        "no",
+        "yes",
+        "--appendfsync",
+        "everysec",
         "--maxmemory",
-        "128mb",
+        "${REDIS_MAXMEMORY:-256mb}",
         "--maxmemory-policy",
-        "allkeys-lru",
+        "noeviction",
       ]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -55,9 +71,11 @@ services:
       retries: 10
     networks: [backend]
     security_opt: [no-new-privileges:true]
+    volumes:
+      - redis_data:/data
 
   caddy:
-    image: caddy:2.10.2-alpine
+    image: caddy:2.11.4-alpine
     restart: unless-stopped
     environment:
       DOMAIN: ${DOMAIN}
@@ -74,13 +92,19 @@ services:
         condition: service_healthy
     networks: [backend]
     security_opt: [no-new-privileges:true]
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
 
   turn:
-    image: coturn/coturn:4.6.3
+    profiles: [turn-relay]
+    image: coturn/coturn:4.15.0-r0-alpine
     restart: unless-stopped
     command:
       - --log-file=stdout
-      - --no-cli
+      - --no-tls
+      - --no-dtls
       - --fingerprint
       - --use-auth-secret
       - --static-auth-secret=${TURN_SECRET}
@@ -104,3 +128,4 @@ networks:
 volumes:
   caddy_data:
   caddy_config:
+  redis_data:

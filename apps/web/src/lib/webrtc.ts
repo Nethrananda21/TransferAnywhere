@@ -1,26 +1,45 @@
 import {
   encodeMessage,
+  MAX_CONTROL_BYTES,
   parseTransferControl,
-  type ClientMessage,
-  type IceServerConfig,
+  type IceAccess,
+  type SignalData,
   type TransferControlMessage,
   type TransferFile,
   type TransferManifest,
 } from "@transfer/protocol";
-import { HashClient } from "./hash.js";
+import { HashBatcher, HashClient } from "./hash.js";
 import { FileWindowReader } from "./file-reader.js";
 import type { ReceiveSink, SavedFile } from "./storage.js";
 import { TransferRateEstimator } from "./transfer-rate.js";
+import { transferRelativePath } from "./file-selection.js";
 
 const FRAME_MAGIC = 0x54414631;
 const HEADER_BYTES = 20;
 const KIB = 1024;
 const MIB = 1024 * KIB;
+// Keep each JavaScript message inside the cross-browser WebRTC default. Larger
+// messages are legal when negotiated, but SCTP must fragment them and an
+// ordered channel cannot deliver the following message until every fragment
+// arrives. Small wire messages keep loss recovery predictable, especially on
+// mobile and Wi-Fi uplinks, while the multi-MiB send queue still keeps the
+// transport continuously fed.
+const MAX_INTEROPERABLE_FRAME_BYTES = 64 * KIB;
+const MAX_HASH_CHECKPOINTS = 64;
+const SEND_QUEUE_POLL_INTERVAL_MS = 50;
+const PAYLOAD_STALL_TIMEOUT_MS = 20_000;
+const PAYLOAD_WATCHDOG_INTERVAL_MS = 2_000;
+const DIRECT_CONNECTION_CHECK_MS = 15_000;
+const LOW_LATENCY_PATH_RTT_MS = 20;
+const TRANSFER_CHANNEL_LABEL = "transfer-v3";
+const AUXILIARY_DATA_LANE = 1;
 
 export type TransferTuning = {
   chunkSizeCap: number;
   readWindowSize: number;
-  highWaterMark: number;
+  sendQueueLimit: number;
+  receiveWindowSize: number;
+  hashBatchSize: number;
   hashPipelineDepth: number;
   iceCandidatePoolSize: number;
   progressIntervalMs: number;
@@ -28,8 +47,13 @@ export type TransferTuning = {
 
 /**
  * Keep memory and UI work bounded on modest hardware while allowing capable
- * devices to build a larger SCTP queue for high-throughput local transfers.
- * Missing hints use the balanced profile because browsers may omit them.
+ * devices to queue more application payload for the browser transport.
+ * `sendQueueLimit` is an application backpressure limit, not SCTP's congestion
+ * window or a count of network bytes awaiting acknowledgement.
+ * `receiveWindowSize` limits receiver-committed bytes awaiting an acknowledgement
+ * and therefore must cover realistic internet RTT without becoming a tiny
+ * application-level throughput ceiling. Missing hints use the balanced profile
+ * because browsers may omit them.
  */
 export function chooseTransferTuning(
   deviceMemory?: number,
@@ -41,11 +65,13 @@ export function chooseTransferTuning(
   ) {
     return {
       chunkSizeCap: 64 * KIB,
-      readWindowSize: 512 * KIB,
-      highWaterMark: 2 * MIB,
-      hashPipelineDepth: 4,
+      readWindowSize: 1 * MIB,
+      sendQueueLimit: 1 * MIB,
+      receiveWindowSize: 2 * MIB,
+      hashBatchSize: 256 * KIB,
+      hashPipelineDepth: 2,
       iceCandidatePoolSize: 1,
-      progressIntervalMs: 250,
+      progressIntervalMs: 300,
     };
   }
   if (
@@ -54,9 +80,11 @@ export function chooseTransferTuning(
   ) {
     return {
       chunkSizeCap: 256 * KIB,
-      readWindowSize: 1 * MIB,
-      highWaterMark: 4 * MIB,
-      hashPipelineDepth: 8,
+      readWindowSize: 4 * MIB,
+      sendQueueLimit: 4 * MIB,
+      receiveWindowSize: 4 * MIB,
+      hashBatchSize: 512 * KIB,
+      hashPipelineDepth: 4,
       iceCandidatePoolSize: 2,
       progressIntervalMs: 180,
     };
@@ -64,27 +92,83 @@ export function chooseTransferTuning(
   if ((deviceMemory ?? 0) >= 8 && (hardwareConcurrency ?? 0) >= 8) {
     return {
       chunkSizeCap: 256 * KIB,
-      readWindowSize: 2 * MIB,
-      highWaterMark: 8 * MIB,
-      hashPipelineDepth: 16,
+      readWindowSize: 8 * MIB,
+      sendQueueLimit: 8 * MIB,
+      receiveWindowSize: 8 * MIB,
+      hashBatchSize: 1 * MIB,
+      hashPipelineDepth: 8,
       iceCandidatePoolSize: 4,
       progressIntervalMs: 120,
     };
   }
+  if (
+    (deviceMemory === undefined && (hardwareConcurrency ?? 0) >= 6) ||
+    (hardwareConcurrency === undefined && (deviceMemory ?? 0) >= 8)
+  ) {
+    // Safari intentionally omits `deviceMemory`. A modern Apple CPU should not
+    // be forced into the conservative unknown-device sender queue, but retain
+    // moderate read/hash buffers because RAM capacity is still unknown.
+    return {
+      chunkSizeCap: 256 * KIB,
+      readWindowSize: 4 * MIB,
+      sendQueueLimit: 8 * MIB,
+      receiveWindowSize: 4 * MIB,
+      hashBatchSize: 512 * KIB,
+      hashPipelineDepth: 4,
+      iceCandidatePoolSize: 2,
+      progressIntervalMs: 150,
+    };
+  }
   return {
-    chunkSizeCap: 256 * KIB,
-    readWindowSize: 1 * MIB,
-    highWaterMark: 4 * MIB,
-    hashPipelineDepth: 8,
+    chunkSizeCap: 128 * KIB,
+    readWindowSize: 2 * MIB,
+    sendQueueLimit: 2 * MIB,
+    receiveWindowSize: 4 * MIB,
+    hashBatchSize: 512 * KIB,
+    hashPipelineDepth: 4,
     iceCandidatePoolSize: 2,
     progressIntervalMs: 150,
   };
+}
+
+/**
+ * A second SCTP association gives capable Apple/browser senders an independent
+ * congestion window. Keep one lane on modest devices so the optimization does
+ * not multiply WebRTC CPU, socket, or memory overhead there.
+ */
+export function chooseDataLaneCount(
+  deviceMemory?: number,
+  hardwareConcurrency?: number,
+): 1 | 2 {
+  if ((hardwareConcurrency ?? 0) < 6) return 1;
+  if (deviceMemory !== undefined && deviceMemory < 4) return 1;
+  return 2;
 }
 
 export function reconnectDelayMs(attempt: number): number {
   return [1_500, 3_000, 5_000, 8_000, 12_000, 15_000][
     Math.min(Math.max(0, attempt), 5)
   ]!;
+}
+
+export function isSendQueueLow(
+  bufferedAmount: number,
+  lowThreshold: number,
+): boolean {
+  return bufferedAmount <= lowThreshold;
+}
+
+export function isPayloadProgressStalled(
+  progressExpected: boolean,
+  lastProgressAt: number,
+  now: number,
+  paused: boolean,
+  hidden: boolean,
+  timeoutMs = PAYLOAD_STALL_TIMEOUT_MS,
+): boolean {
+  return (
+    progressExpected && !paused && !hidden && now - lastProgressAt >= timeoutMs
+  );
 }
 
 class RecoveryInterrupted extends Error {
@@ -94,16 +178,58 @@ class RecoveryInterrupted extends Error {
   }
 }
 
-export type PeerStatus =
+type PeerStatus =
   "connecting" | "connected" | "disconnected" | "failed" | "closed";
 export type TransportKind = "local-direct" | "direct" | "relayed" | "unknown";
+export type RelaySuggestionReason = "unavailable" | "stalled";
 
 export function routeChunkSizeCap(
   deviceCap: number,
   transport: TransportKind,
+  roundTripTimeMs?: number,
 ): number {
-  const routeCap = transport === "local-direct" ? 256 * KIB : 128 * KIB;
+  const lowLatencyPath =
+    roundTripTimeMs !== undefined &&
+    roundTripTimeMs > 0 &&
+    roundTripTimeMs <= LOW_LATENCY_PATH_RTT_MS;
+  const routeCap =
+    transport === "local-direct" || lowLatencyPath ? 256 * KIB : 128 * KIB;
   return Math.min(deviceCap, routeCap);
+}
+
+export function interoperablePayloadSize(
+  routeCap: number,
+  negotiatedMessageSize: number,
+): number {
+  const negotiatedCap =
+    negotiatedMessageSize === 0
+      ? MAX_INTEROPERABLE_FRAME_BYTES
+      : Math.min(negotiatedMessageSize, MAX_INTEROPERABLE_FRAME_BYTES);
+  return Math.max(4 * KIB, Math.min(routeCap, negotiatedCap - HEADER_BYTES));
+}
+
+/**
+ * Limit data queued ahead of a user pause. Internet paths need enough queued
+ * work to keep SCTP fed across their RTT, but an 8 MiB LAN-oriented queue can
+ * take many seconds to drain on a slow relay and delay control messages that
+ * share the association.
+ */
+export function routeSendQueueLimit(
+  deviceLimit: number,
+  transport: TransportKind,
+  roundTripTimeMs?: number,
+): number {
+  const lowLatencyPath =
+    roundTripTimeMs !== undefined &&
+    roundTripTimeMs > 0 &&
+    roundTripTimeMs <= LOW_LATENCY_PATH_RTT_MS;
+  const routeLimit =
+    transport === "local-direct" || (transport !== "relayed" && lowLatencyPath)
+      ? deviceLimit
+      : transport === "relayed"
+        ? 1 * MIB
+        : 2 * MIB;
+  return Math.min(deviceLimit, routeLimit);
 }
 
 export function isValidProgressAck(
@@ -118,10 +244,58 @@ export function isValidProgressAck(
   );
 }
 
+export function isReceiverWindowAvailable(
+  nextOffset: number,
+  acknowledgedOffset: number,
+  receiveWindowSize: number,
+): boolean {
+  return nextOffset - acknowledgedOffset <= receiveWindowSize;
+}
+
+export function canReuseConnectedTransport(
+  forceConnectionReset: boolean,
+  connectionState: RTCPeerConnectionState,
+  controlState?: RTCDataChannelState,
+  dataState?: RTCDataChannelState,
+): boolean {
+  return (
+    !forceConnectionReset &&
+    connectionState === "connected" &&
+    controlState === "open" &&
+    dataState === "open"
+  );
+}
+
+export function directOnlyIceServers(
+  iceServers: IceAccess["iceServers"],
+): IceAccess["iceServers"] {
+  return iceServers.flatMap((server) => {
+    const urls = (
+      Array.isArray(server.urls) ? server.urls : [server.urls]
+    ).filter((url) => url.trim().toLowerCase().startsWith("stun:"));
+    if (urls.length === 0) return [];
+    return [{ urls }];
+  });
+}
+
 type CandidateStats = RTCStats & {
   address?: string;
   candidateType?: RTCIceCandidateType;
   ip?: string;
+};
+
+type CandidatePairStats = RTCStats & {
+  currentRoundTripTime?: number;
+  localCandidateId?: string;
+  remoteCandidateId?: string;
+};
+
+type AuxiliaryLane = {
+  pc: RTCPeerConnection;
+  remoteDescriptionSet: boolean;
+  pendingCandidates: (RTCIceCandidateInit | null)[];
+  localDescriptionPublished: boolean;
+  bufferedLocalCandidates: SignalData[];
 };
 
 export function classifyTransport(
@@ -202,6 +376,7 @@ export type PeerEvents = {
   onRecoveryRequest: () => Promise<void>;
   onStatus: (status: PeerStatus) => void;
   onTransport: (transport: TransportKind) => void;
+  onRelaySuggested: (reason: RelaySuggestionReason) => void;
   onManifest: (manifest: TransferManifest) => void;
   onProgress: (progress: TransferProgress) => void;
   onFinalizing: (fileName: string) => void;
@@ -213,12 +388,11 @@ export type PeerEvents = {
   onError: (message: string) => void;
 };
 
-export type SignalData = Extract<ClientMessage, { type: "signal" }>["data"];
-
 export type SenderFile = TransferFile & { source: File };
 type ReceiverReadyState = {
   offsets: Record<string, number>;
   verifiedFileIds: string[];
+  receiveWindowBytes?: number;
 };
 
 export function planResume(
@@ -237,12 +411,39 @@ export function planResume(
   };
 }
 
+export type HashCheckpoint = {
+  offset: number;
+  state: Uint8Array;
+};
+
+export function selectHashCheckpoint(
+  checkpoints: readonly HashCheckpoint[],
+  targetOffset: number,
+): HashCheckpoint | undefined {
+  let selected: HashCheckpoint | undefined;
+  for (const checkpoint of checkpoints) {
+    if (
+      checkpoint.offset <= targetOffset &&
+      (!selected || checkpoint.offset > selected.offset)
+    ) {
+      selected = checkpoint;
+    }
+  }
+  return selected;
+}
+
 export class PeerTransfer {
   private pc!: RTCPeerConnection;
   private readonly hash = new HashClient();
   private readonly tuning: TransferTuning;
+  private readonly receiveHash: HashBatcher;
   private controlChannel: RTCDataChannel | undefined;
   private dataChannel: RTCDataChannel | undefined;
+  private readonly dataChannels: (RTCDataChannel | undefined)[] = [];
+  private auxiliaryLane: AuxiliaryLane | undefined;
+  private readonly dataLaneCount: 1 | 2;
+  private expectedDataLaneCount: 1 | 2;
+  private sendLaneCursor = 0;
   private manifest?: TransferManifest;
   private senderFiles: SenderFile[] = [];
   private sink?: ReceiveSink;
@@ -257,10 +458,16 @@ export class PeerTransfer {
   private cancelled = false;
   private closed = false;
   private readonly localPauseReasons = new Set<PauseReason>();
+  private localPauseRevision = 0;
   private remotePaused = false;
   private remotePauseReason: PauseReason | undefined;
-  private lastPauseState = "false:false";
+  private remotePauseRevision = -1;
+  private lastPauseState = "false:false::";
   private readonly pauseWaiters = new Set<{
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }>();
+  private readonly receiveWindowWaiters = new Set<{
     resolve: () => void;
     reject: (error: Error) => void;
   }>();
@@ -297,34 +504,79 @@ export class PeerTransfer {
     string,
     { offset: number; at: number }
   >();
+  private readonly pendingReceiveFrames = new Map<
+    string,
+    Map<number, ArrayBuffer>
+  >();
+  private pendingReceiveBytes = 0;
   private readonly verifiedFiles = new Set<string>();
-  private transportKind: TransportKind = "unknown";
+  private readonly hashCheckpoints = new Map<string, Map<number, Uint8Array>>();
+  private webRtcTransportKind: TransportKind = "unknown";
+  private pathRoundTripTimeMs: number | undefined;
   private readonly pendingFileCompletions = new Map<string, string>();
   private readonly verifyingFiles = new Set<string>();
   private heartbeatTimer: number | undefined;
   private lastPeerActivityAt = performance.now();
+  private payloadWatchdogTimer: number | undefined;
+  private lastPayloadProgressAt = performance.now();
+  private payloadProgressExpected = false;
+  private readonly lastSentOffsets = new Map<string, number>();
+  private iceServers: IceAccess["iceServers"];
+  private icePolicy: IceAccess["policy"];
+  private directConnectionTimer: number | undefined;
+  private relaySuggestionReported = false;
+  private preparedRelayIceServers: IceAccess["iceServers"] | undefined;
+  private readonly relayAvailable: boolean;
 
   constructor(
     private readonly role: "sender" | "receiver",
-    private readonly iceServers: IceServerConfig[],
+    ice: IceAccess,
     private readonly events: PeerEvents,
-    private readonly reconnectGraceSeconds = 120,
   ) {
+    this.relayAvailable = ice.relayAvailable === true;
+    this.icePolicy = this.relayAvailable ? ice.policy : "direct";
+    this.iceServers =
+      this.icePolicy === "direct"
+        ? directOnlyIceServers(ice.iceServers)
+        : ice.iceServers;
+    this.reconnectGraceSeconds = ice.reconnectGraceSeconds;
     const hints = navigator as Navigator & { deviceMemory?: number };
+    this.dataLaneCount = chooseDataLaneCount(
+      hints.deviceMemory,
+      hints.hardwareConcurrency,
+    );
+    this.expectedDataLaneCount =
+      role === "sender" && this.icePolicy === "direct" ? this.dataLaneCount : 1;
     this.tuning = chooseTransferTuning(
       hints.deviceMemory,
       hints.hardwareConcurrency,
     );
+    this.receiveHash = new HashBatcher(
+      this.hash,
+      this.tuning.hashBatchSize,
+      this.tuning.hashPipelineDepth,
+    );
     this.setupConnection(role === "sender");
+    if (
+      role === "sender" &&
+      this.icePolicy === "direct" &&
+      this.dataLaneCount > 1
+    )
+      this.setupAuxiliaryLane(true);
   }
+
+  private readonly reconnectGraceSeconds: number;
 
   private setupConnection(createChannels: boolean): void {
     const generation = this.connectionGeneration;
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers as RTCIceServer[],
+      iceTransportPolicy: this.icePolicy === "relay" ? "relay" : "all",
       iceCandidatePoolSize: this.tuning.iceCandidatePoolSize,
     });
     this.pc = pc;
+    this.webRtcTransportKind = "unknown";
+    this.pathRoundTripTimeMs = undefined;
     this.remoteDescriptionSet = false;
     this.pendingCandidates.length = 0;
     this.localDescriptionPublished = false;
@@ -360,25 +612,105 @@ export class PeerTransfer {
     if (createChannels) {
       this.attachChannel(pc.createDataChannel("control-v1", { ordered: true }));
       this.attachChannel(
-        pc.createDataChannel("transfer-v2", { ordered: true }),
+        // Frames carry an authenticated file index and byte offset, so strict
+        // SCTP ordering only adds head-of-line stalls when one Wi-Fi packet is
+        // retransmitted. Reliable unordered delivery plus bounded receiver
+        // reassembly preserves every byte and lets complete later messages
+        // continue across a lossy path.
+        pc.createDataChannel(TRANSFER_CHANNEL_LABEL, { ordered: false }),
       );
     }
+    if (this.icePolicy === "direct") this.startDirectConnectionCheck();
+  }
+
+  private setupAuxiliaryLane(createChannel: boolean): AuxiliaryLane {
+    const generation = this.connectionGeneration;
+    const pc = new RTCPeerConnection({
+      iceServers: this.iceServers as RTCIceServer[],
+      iceTransportPolicy: this.icePolicy === "relay" ? "relay" : "all",
+      iceCandidatePoolSize: Math.min(1, this.tuning.iceCandidatePoolSize),
+    });
+    const lane: AuxiliaryLane = {
+      pc,
+      remoteDescriptionSet: false,
+      pendingCandidates: [],
+      localDescriptionPublished: false,
+      bufferedLocalCandidates: [],
+    };
+    this.auxiliaryLane = lane;
+    this.expectedDataLaneCount = 2;
+    for (const channel of this.dataChannels) {
+      if (channel)
+        channel.bufferedAmountLowThreshold = this.sendQueueLimitPerLane() / 2;
+    }
+
+    pc.addEventListener("icecandidate", (event) => {
+      if (
+        lane !== this.auxiliaryLane ||
+        generation !== this.connectionGeneration
+      )
+        return;
+      const signal: SignalData = {
+        kind: "candidate",
+        generation,
+        lane: AUXILIARY_DATA_LANE,
+        candidate: event.candidate
+          ? {
+              candidate: event.candidate.candidate,
+              sdpMid: event.candidate.sdpMid,
+              sdpMLineIndex: event.candidate.sdpMLineIndex,
+              usernameFragment: event.candidate.usernameFragment,
+            }
+          : null,
+      };
+      if (!lane.localDescriptionPublished)
+        lane.bufferedLocalCandidates.push(signal);
+      else
+        void this.events.onSignal(signal).catch(() => this.scheduleRecovery());
+    });
+    pc.addEventListener("connectionstatechange", () => {
+      if (lane !== this.auxiliaryLane) return;
+      if (pc.connectionState === "connected") {
+        this.maybeStartTransfer();
+        if (this.connectionsReady()) this.finishRecovery();
+      } else if (
+        pc.connectionState === "disconnected" ||
+        pc.connectionState === "failed"
+      )
+        this.scheduleRecovery(0);
+    });
+    pc.addEventListener("datachannel", (event) => {
+      if (lane === this.auxiliaryLane)
+        this.attachChannel(event.channel, AUXILIARY_DATA_LANE);
+      else event.channel.close();
+    });
+    if (createChannel)
+      this.attachChannel(
+        pc.createDataChannel(TRANSFER_CHANNEL_LABEL, { ordered: false }),
+        AUXILIARY_DATA_LANE,
+      );
+    return lane;
   }
 
   async startSender(files: File[]): Promise<void> {
-    this.senderFiles = files.map((source) => ({
-      id: crypto.randomUUID(),
-      name: source.name,
-      size: source.size,
-      type: source.type || "application/octet-stream",
-      lastModified: source.lastModified,
-      source,
-    }));
+    this.senderFiles = files.map((source) => {
+      const relativePath = transferRelativePath(source);
+      return {
+        id: crypto.randomUUID(),
+        name: source.name,
+        ...(relativePath ? { relativePath } : {}),
+        size: source.size,
+        type: source.type || "application/octet-stream",
+        lastModified: source.lastModified,
+        source,
+      };
+    });
     this.manifest = {
       transferId: crypto.randomUUID(),
       files: this.senderFiles.map((file) => ({
         id: file.id,
         name: file.name,
+        ...(file.relativePath ? { relativePath: file.relativePath } : {}),
         size: file.size,
         type: file.type,
         lastModified: file.lastModified,
@@ -388,12 +720,24 @@ export class PeerTransfer {
         0,
       ),
     };
-    await this.makeOffer();
+    const manifestBytes = new TextEncoder().encode(
+      encodeMessage({ type: "manifest", manifest: this.manifest }),
+    ).byteLength;
+    if (manifestBytes > MAX_CONTROL_BYTES) {
+      throw new Error(
+        "The selected folder structure is too large; choose fewer files or a shallower folder",
+      );
+    }
+    await Promise.all([
+      this.makeOffer(),
+      ...(this.auxiliaryLane ? [this.makeAuxiliaryOffer(false)] : []),
+    ]);
   }
 
   async handleSignal(data: SignalData): Promise<void> {
     try {
       const generation = data.generation ?? 0;
+      const laneIndex = data.lane ?? 0;
       if (generation < this.connectionGeneration) return;
       if (generation > this.connectionGeneration) {
         if (
@@ -402,7 +746,12 @@ export class PeerTransfer {
           !data.reset
         )
           return;
+        if (data.icePolicy === "relay") this.activatePreparedRelay();
         this.replaceConnection(generation, false);
+      }
+      if (laneIndex === AUXILIARY_DATA_LANE) {
+        await this.handleAuxiliarySignal(data);
+        return;
       }
       if (data.kind === "description") {
         await this.pc.setRemoteDescription(
@@ -437,11 +786,60 @@ export class PeerTransfer {
     }
   }
 
+  private async handleAuxiliarySignal(data: SignalData): Promise<void> {
+    let lane = this.auxiliaryLane;
+    if (!lane) {
+      if (data.kind !== "description" || data.description.type !== "offer")
+        return;
+      lane = this.setupAuxiliaryLane(false);
+    }
+    if (data.kind === "description") {
+      await lane.pc.setRemoteDescription(
+        data.description as RTCSessionDescriptionInit,
+      );
+      lane.remoteDescriptionSet = true;
+      await Promise.all(
+        lane.pendingCandidates
+          .splice(0)
+          .map((candidate) => lane.pc.addIceCandidate(candidate)),
+      );
+      if (data.description.type === "offer") {
+        lane.localDescriptionPublished = false;
+        lane.bufferedLocalCandidates = [];
+        await lane.pc.setLocalDescription(await lane.pc.createAnswer());
+        await this.publishAuxiliaryDescription(false);
+      }
+    } else if (lane.remoteDescriptionSet) {
+      await lane.pc.addIceCandidate(
+        data.candidate as RTCIceCandidateInit | null,
+      );
+    } else {
+      lane.pendingCandidates.push(data.candidate as RTCIceCandidateInit | null);
+    }
+  }
+
   recover(forceConnectionReset = false): void {
     if (this.closed || this.cancelled || this.completed) return;
     this.forceConnectionReset ||= forceConnectionReset;
     this.events.onStatus("disconnected");
     this.scheduleRecovery(0);
+  }
+
+  prepareRelay(ice: IceAccess): void {
+    if (!this.relayAvailable)
+      throw new Error("TURN relay transfers are disabled");
+    if (ice.policy !== "relay" || ice.iceServers.length === 0)
+      throw new Error("The relay configuration is invalid");
+    this.preparedRelayIceServers = ice.iceServers;
+  }
+
+  async switchToRelay(): Promise<void> {
+    this.activatePreparedRelay();
+    if (this.webRtcTransportKind === "relayed") return;
+    this.events.onStatus("disconnected");
+    if (this.role !== "sender") return;
+    this.replaceConnection(this.connectionGeneration + 1, true);
+    await this.makeOffer(false, true, "relay");
   }
 
   accept(sink: ReceiveSink): void {
@@ -455,26 +853,32 @@ export class PeerTransfer {
       transferId: this.manifest.transferId,
       offsets: {},
       verifiedFileIds: [],
+      receiveWindowBytes: this.tuning.receiveWindowSize,
     });
   }
 
   setPaused(reason: PauseReason, paused: boolean): void {
-    const wasLocallyPaused = this.localPauseReasons.size > 0;
+    const previous = this.localPauseSignature();
     if (paused) this.localPauseReasons.add(reason);
     else this.localPauseReasons.delete(reason);
-    const locallyPaused = this.localPauseReasons.size > 0;
+    const changed = previous !== this.localPauseSignature();
+    if (changed) this.localPauseRevision += 1;
     this.publishPauseState();
-    if (
-      wasLocallyPaused !== locallyPaused &&
-      this.controlChannel?.readyState === "open"
-    ) {
-      this.sendPauseState();
+    if (changed && this.controlChannel?.readyState === "open") {
+      try {
+        this.sendPauseState();
+      } catch {
+        // The local barrier is already active. A replacement control channel
+        // resends the latest revision on open, so a close/send race is safe.
+        this.scheduleRecovery(0);
+      }
     }
   }
 
   cancel(reason = "Transfer cancelled"): void {
     if (this.closed || this.completed || this.cancelled) return;
     this.cancelled = true;
+    this.rejectReceiveWindowWaiters(new Error(reason));
     if (this.controlChannel?.readyState === "open") {
       try {
         this.sendControl({ type: "cancel", reason });
@@ -485,7 +889,7 @@ export class PeerTransfer {
     void this.sink?.abort().catch(() => undefined);
     this.events.onCancelled(reason);
     this.setActive(false);
-    this.dataChannel?.close();
+    for (const channel of this.dataChannels) channel?.close();
     window.setTimeout(() => this.close(), 100);
   }
 
@@ -496,14 +900,24 @@ export class PeerTransfer {
       void this.sink?.abort().catch(() => undefined);
     if (this.recoveryTimer) window.clearTimeout(this.recoveryTimer);
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
+    if (this.payloadWatchdogTimer)
+      window.clearInterval(this.payloadWatchdogTimer);
+    this.clearDirectConnectionCheck();
     this.controlChannel?.close();
-    this.dataChannel?.close();
+    for (const channel of this.dataChannels) channel?.close();
     this.pc.close();
+    this.auxiliaryLane?.pc.close();
     this.hash.close();
+    this.hashCheckpoints.clear();
+    this.pendingReceiveFrames.clear();
+    this.pendingReceiveBytes = 0;
     this.setActive(false);
     for (const waiter of this.pauseWaiters)
       waiter.reject(new Error("Transfer closed while paused"));
     this.pauseWaiters.clear();
+    this.rejectReceiveWindowWaiters(
+      new Error("Transfer closed while waiting for the receiver"),
+    );
     for (const waiter of this.fileReadyWaiters.values()) {
       window.clearTimeout(waiter.timeout);
       waiter.reject(new Error("Transfer closed before the receiver was ready"));
@@ -516,15 +930,52 @@ export class PeerTransfer {
     this.verificationWaiters.clear();
   }
 
-  private async makeOffer(restart = false, reset = false): Promise<void> {
+  private async makeOffer(
+    restart = false,
+    reset = false,
+    icePolicy?: IceAccess["policy"],
+  ): Promise<void> {
     this.localDescriptionPublished = false;
     this.bufferedLocalCandidates = [];
     if (restart) this.pc.restartIce();
     await this.pc.setLocalDescription(await this.pc.createOffer());
-    await this.publishLocalDescription(reset);
+    await this.publishLocalDescription(reset, icePolicy);
   }
 
-  private async publishLocalDescription(reset: boolean): Promise<void> {
+  private async makeAuxiliaryOffer(
+    reset: boolean,
+    restart = false,
+  ): Promise<void> {
+    const lane = this.auxiliaryLane;
+    if (!lane) return;
+    lane.localDescriptionPublished = false;
+    lane.bufferedLocalCandidates = [];
+    if (restart) lane.pc.restartIce();
+    await lane.pc.setLocalDescription(await lane.pc.createOffer());
+    await this.publishAuxiliaryDescription(reset);
+  }
+
+  private async publishAuxiliaryDescription(reset: boolean): Promise<void> {
+    const lane = this.auxiliaryLane;
+    const description = lane?.pc.localDescription;
+    if (!lane || !description)
+      throw new Error("Auxiliary WebRTC description is unavailable");
+    await this.events.onSignal({
+      kind: "description",
+      generation: this.connectionGeneration,
+      lane: AUXILIARY_DATA_LANE,
+      ...(reset ? { reset: true } : {}),
+      description: description.toJSON(),
+    });
+    lane.localDescriptionPublished = true;
+    for (const candidate of lane.bufferedLocalCandidates.splice(0))
+      await this.events.onSignal(candidate);
+  }
+
+  private async publishLocalDescription(
+    reset: boolean,
+    icePolicy?: IceAccess["policy"],
+  ): Promise<void> {
     const description = this.pc.localDescription;
     if (!description)
       throw new Error("Local WebRTC description is unavailable");
@@ -532,6 +983,7 @@ export class PeerTransfer {
       kind: "description",
       generation: this.connectionGeneration,
       ...(reset ? { reset: true } : {}),
+      ...(icePolicy ? { icePolicy } : {}),
       description: description.toJSON(),
     });
     this.localDescriptionPublished = true;
@@ -543,19 +995,44 @@ export class PeerTransfer {
     this.interruptTransferForRecovery();
     this.replacingConnection = true;
     this.controlChannel?.close();
-    this.dataChannel?.close();
+    for (const channel of this.dataChannels) channel?.close();
     this.pc.close();
+    this.auxiliaryLane?.pc.close();
     this.controlChannel = undefined;
     this.dataChannel = undefined;
+    this.dataChannels.length = 0;
+    this.auxiliaryLane = undefined;
+    this.expectedDataLaneCount =
+      this.role === "sender" && this.icePolicy === "direct"
+        ? this.dataLaneCount
+        : 1;
     this.connectionGeneration = generation;
     this.setupConnection(createChannels);
+    if (
+      createChannels &&
+      this.role === "sender" &&
+      this.icePolicy === "direct" &&
+      this.dataLaneCount > 1
+    )
+      this.setupAuxiliaryLane(true);
     this.replacingConnection = false;
   }
 
   private interruptTransferForRecovery(): void {
+    this.payloadProgressExpected = false;
+    this.lastSentOffsets.clear();
     this.transferEpoch += 1;
     this.transferStarted = false;
     this.readyState = undefined;
+    this.sendLaneCursor = 0;
+    this.pendingReceiveFrames.clear();
+    this.pendingReceiveBytes = 0;
+    // Release work belonging to the old generation. Sender loops re-check the
+    // epoch and receiver frames re-check the channel generation before doing
+    // any more I/O; new-generation work creates a fresh pause barrier.
+    for (const waiter of this.pauseWaiters) waiter.resolve();
+    this.pauseWaiters.clear();
+    this.rejectReceiveWindowWaiters(new RecoveryInterrupted());
     for (const waiter of this.fileReadyWaiters.values()) {
       window.clearTimeout(waiter.timeout);
       waiter.reject(new RecoveryInterrupted());
@@ -568,10 +1045,20 @@ export class PeerTransfer {
     this.verificationWaiters.clear();
   }
 
-  private attachChannel(channel: RTCDataChannel): void {
+  private attachChannel(channel: RTCDataChannel, laneIndex = 0): void {
+    const generation = this.connectionGeneration;
     if (channel.label === "control-v1") {
+      if (laneIndex !== 0) {
+        channel.close();
+        return;
+      }
       this.controlChannel = channel;
       channel.addEventListener("open", () => {
+        if (
+          channel !== this.controlChannel ||
+          generation !== this.connectionGeneration
+        )
+          return;
         this.startHeartbeat(channel);
         this.events.onStatus("connected");
         this.sendPauseState();
@@ -582,6 +1069,11 @@ export class PeerTransfer {
       channel.addEventListener(
         "message",
         (event: MessageEvent<string | ArrayBuffer>) => {
+          if (
+            channel !== this.controlChannel ||
+            generation !== this.connectionGeneration
+          )
+            return;
           if (typeof event.data !== "string")
             return this.fail(
               new Error("Invalid control message"),
@@ -589,9 +1081,16 @@ export class PeerTransfer {
             );
           this.notePeerActivity();
           this.controlQueue = this.controlQueue
-            .then(() =>
-              this.handleControl(parseTransferControl(event.data as string)),
-            )
+            .then(() => {
+              if (
+                channel !== this.controlChannel ||
+                generation !== this.connectionGeneration
+              )
+                return;
+              return this.handleControl(
+                parseTransferControl(event.data as string),
+              );
+            })
             .catch((error: unknown) =>
               this.handleQueuedError(
                 error,
@@ -601,7 +1100,7 @@ export class PeerTransfer {
         },
       );
       channel.addEventListener("error", () =>
-        this.handleTransportClosure(channel),
+        this.handleTransportClosure(channel, true),
       );
       channel.addEventListener("close", () =>
         this.handleTransportClosure(channel),
@@ -609,17 +1108,29 @@ export class PeerTransfer {
       return;
     }
 
-    if (channel.label !== "transfer-v2") {
+    if (channel.label !== TRANSFER_CHANNEL_LABEL) {
       channel.close();
       return;
     }
-    this.dataChannel = channel;
+    this.dataChannels[laneIndex] = channel;
+    if (laneIndex === 0) this.dataChannel = channel;
     channel.binaryType = "arraybuffer";
-    channel.bufferedAmountLowThreshold = this.highWaterMark() / 2;
-    channel.addEventListener("open", () => this.maybeStartTransfer());
+    channel.bufferedAmountLowThreshold = this.sendQueueLimitPerLane() / 2;
+    channel.addEventListener("open", () => {
+      if (
+        channel === this.dataChannels[laneIndex] &&
+        generation === this.connectionGeneration
+      )
+        this.maybeStartTransfer();
+    });
     channel.addEventListener(
       "message",
       (event: MessageEvent<string | ArrayBuffer>) => {
+        if (
+          channel !== this.dataChannels[laneIndex] ||
+          generation !== this.connectionGeneration
+        )
+          return;
         if (!(event.data instanceof ArrayBuffer))
           return this.fail(
             new Error("Invalid binary transfer frame"),
@@ -627,21 +1138,31 @@ export class PeerTransfer {
           );
         this.notePeerActivity();
         this.receiveQueue = this.receiveQueue
-          .then(() => this.handleFrame(event.data as ArrayBuffer))
+          .then(() => {
+            if (
+              channel !== this.dataChannels[laneIndex] ||
+              generation !== this.connectionGeneration
+            )
+              return;
+            return this.handleFrame(event.data as ArrayBuffer, generation);
+          })
           .catch((error: unknown) =>
             this.handleQueuedError(error, "Could not process incoming data"),
           );
       },
     );
     channel.addEventListener("error", () =>
-      this.handleTransportClosure(channel),
+      this.handleTransportClosure(channel, true),
     );
     channel.addEventListener("close", () =>
       this.handleTransportClosure(channel),
     );
   }
 
-  private handleTransportClosure(channel: RTCDataChannel): void {
+  private handleTransportClosure(
+    channel: RTCDataChannel,
+    forceReset = false,
+  ): void {
     if (
       this.closed ||
       this.cancelled ||
@@ -649,7 +1170,9 @@ export class PeerTransfer {
       this.replacingConnection
     )
       return;
-    if (channel !== this.controlChannel && channel !== this.dataChannel) return;
+    if (channel !== this.controlChannel && !this.dataChannels.includes(channel))
+      return;
+    if (forceReset) return this.recoverFromDataPathFailure();
     this.events.onStatus("disconnected");
     this.scheduleRecovery(0);
   }
@@ -668,17 +1191,20 @@ export class PeerTransfer {
     switch (message.type) {
       case "manifest":
         if (this.role !== "receiver") return;
-        validateManifest(message.manifest);
         if (
           this.manifest?.transferId === message.manifest.transferId &&
           this.sink
         ) {
           this.manifest = message.manifest;
+          // A destination write that started on the old path must settle before
+          // its committed offset is used to resume on the new connection.
+          await this.receiveQueue;
           this.sendControl({
             type: "ready",
             transferId: message.manifest.transferId,
             offsets: Object.fromEntries(this.receivedOffsets),
             verifiedFileIds: [...this.verifiedFiles],
+            receiveWindowBytes: this.tuning.receiveWindowSize,
           });
           return;
         }
@@ -690,6 +1216,9 @@ export class PeerTransfer {
           this.readyState = {
             offsets: message.offsets,
             verifiedFileIds: message.verifiedFileIds ?? [],
+            ...(message.receiveWindowBytes !== undefined
+              ? { receiveWindowBytes: message.receiveWindowBytes }
+              : {}),
           };
         }
         this.maybeStartTransfer();
@@ -700,6 +1229,7 @@ export class PeerTransfer {
           (item) => item.id === message.fileId,
         );
         if (!file) throw new Error("Peer referenced an unknown file");
+        this.clearPendingReceiveFrames(file.id);
         const existingOffset = this.receivedOffsets.get(file.id);
         if (existingOffset !== undefined) {
           if (existingOffset !== message.offset)
@@ -715,6 +1245,7 @@ export class PeerTransfer {
           });
           break;
         }
+        this.receiveHash.reset(file.id);
         await this.hash.init(file.id);
         await this.sink.open(file, message.offset);
         this.receivedOffsets.set(file.id, message.offset);
@@ -761,10 +1292,14 @@ export class PeerTransfer {
       case "cancel":
         if (this.completed || this.cancelled) return;
         this.cancelled = true;
+        this.rejectReceiveWindowWaiters(new Error(message.reason));
+        for (const waiter of this.pauseWaiters)
+          waiter.reject(new Error(message.reason));
+        this.pauseWaiters.clear();
         await this.sink?.abort();
         this.events.onCancelled(message.reason);
         this.setActive(false);
-        this.dataChannel?.close();
+        for (const channel of this.dataChannels) channel?.close();
         break;
       case "file-verified":
         this.finishVerification(message.fileId);
@@ -786,10 +1321,16 @@ export class PeerTransfer {
             throw new Error("Peer sent an invalid progress acknowledgement");
           if (message.offset === previous) return;
           this.acknowledgedOffsets.set(file.id, message.offset);
+          this.resolveReceiveWindowWaiters();
+          this.notePayloadAcknowledged(file.id, message.offset);
           this.emitProgress(file.id, message.offset, file.size);
         }
         break;
       case "pause-state":
+        if (message.revision !== undefined) {
+          if (message.revision <= this.remotePauseRevision) break;
+          this.remotePauseRevision = message.revision;
+        }
         this.remotePaused = message.paused;
         this.remotePauseReason = message.paused ? message.reason : undefined;
         this.publishPauseState();
@@ -805,10 +1346,7 @@ export class PeerTransfer {
   private maybeStartTransfer(): void {
     if (this.role !== "sender" || this.transferStarted || !this.readyState)
       return;
-    if (
-      this.controlChannel?.readyState !== "open" ||
-      this.dataChannel?.readyState !== "open"
-    )
+    if (this.controlChannel?.readyState !== "open" || !this.dataLanesReady())
       return;
     this.transferStarted = true;
     const readyState = this.readyState;
@@ -832,6 +1370,11 @@ export class PeerTransfer {
       this.resetProgressClock();
     }
     this.setActive(true);
+    // Route detection is diagnostic and tunes future queue thresholds. It must
+    // never hold the first file byte behind a potentially slow getStats() call.
+    void this.detectTransport();
+    let pendingVerification:
+      { fileId: string; fileSize: number; promise: Promise<void> } | undefined;
 
     for (
       let fileIndex = 0;
@@ -843,16 +1386,30 @@ export class PeerTransfer {
       if (!file) continue;
       if (verifiedFileIds.has(file.id)) continue;
       const offset = Math.min(ready.offsets[file.id] ?? 0, file.size);
+      const receiveWindowSize = ready.receiveWindowBytes ?? 4 * MIB;
       this.acknowledgedOffsets.set(file.id, offset);
-      await this.hash.init(file.id);
-      this.assertTransferEpoch(epoch);
-      await this.detectTransport();
+      const checkpoint = this.hashCheckpoint(file.id, offset);
+      if (checkpoint) await this.hash.restore(file.id, checkpoint.state);
+      else await this.hash.init(file.id);
       this.assertTransferEpoch(epoch);
       const chunkSize = this.chunkSize();
-      await this.hashPrefix(file, offset, chunkSize, epoch);
+      await this.hashRange(
+        file,
+        checkpoint?.offset ?? 0,
+        offset,
+        chunkSize,
+        epoch,
+      );
       const receiverReady = this.waitForFileReady(file.id, offset);
       this.sendTransferControl({ type: "file-start", fileId: file.id, offset });
-      await receiverReady;
+      await Promise.all([
+        receiverReady,
+        ...(pendingVerification ? [pendingVerification.promise] : []),
+      ]);
+      if (pendingVerification) {
+        this.hashCheckpoints.delete(pendingVerification.fileId);
+        this.bytesCompleted += pendingVerification.fileSize;
+      }
       this.assertTransferEpoch(epoch);
       if (this.cancelled) return;
       let pendingHash = Promise.resolve();
@@ -879,38 +1436,52 @@ export class PeerTransfer {
           if (beforeReadPause) await beforeReadPause;
           this.assertTransferEpoch(epoch);
           if (this.cancelled) return;
-          const channel = this.dataChannel;
+          const channel = this.nextDataChannel();
           if (channel?.readyState !== "open") {
             this.scheduleRecovery(0);
             throw new RecoveryInterrupted();
           }
-          const bufferReady = this.bufferBarrier();
+          const bufferReady = this.bufferBarrier(channel);
           if (bufferReady) await bufferReady;
-          await pendingHash;
-          this.assertTransferEpoch(epoch);
           if (this.cancelled) return;
           const payload = bytes.subarray(
             relative,
             Math.min(relative + chunkSize, bytes.byteLength),
           );
           const position = window.start + relative;
+          const nextOffset = position + payload.byteLength;
+          await this.receiverWindowBarrier(
+            file.id,
+            nextOffset,
+            receiveWindowSize,
+            epoch,
+          );
           const beforeSendPause = this.pauseBarrier();
           if (beforeSendPause) await beforeSendPause;
           this.assertTransferEpoch(epoch);
           if (this.cancelled) return;
           try {
-            channel.send(makeFrame(fileIndex, position, payload));
+            const frame = makeFrame(fileIndex, position, payload);
+            channel.send(frame);
+            this.notePayloadSent(file.id, nextOffset);
           } catch {
-            this.scheduleRecovery(0);
+            this.recoverFromDataPathFailure();
             throw new RecoveryInterrupted();
           }
         }
+        const checkpointOffset = window.start + window.buffer.byteLength;
+        // Hash the previous window while this window is sent. Preserve digest
+        // order by waiting only before enqueueing the current window.
+        await pendingHash;
+        this.assertTransferEpoch(epoch);
         pendingHash = this.hash.enqueueUpdate(
           file.id,
           window.buffer,
           0,
           window.buffer.byteLength,
           this.tuning.hashPipelineDepth,
+          (state) =>
+            this.recordHashCheckpoint(file.id, checkpointOffset, state),
         );
       }
 
@@ -925,9 +1496,16 @@ export class PeerTransfer {
         fileId: file.id,
         sha256: digest,
       });
-      await verified;
-      this.assertTransferEpoch(epoch);
-      this.bytesCompleted += file.size;
+      pendingVerification = {
+        fileId: file.id,
+        fileSize: file.size,
+        promise: verified,
+      };
+    }
+    if (pendingVerification) {
+      await pendingVerification.promise;
+      this.hashCheckpoints.delete(pendingVerification.fileId);
+      this.bytesCompleted += pendingVerification.fileSize;
     }
     this.assertTransferEpoch(epoch);
     this.sendTransferControl({
@@ -939,17 +1517,18 @@ export class PeerTransfer {
     this.events.onComplete();
   }
 
-  private async hashPrefix(
+  private async hashRange(
     file: SenderFile,
-    offset: number,
+    start: number,
+    end: number,
     chunkSize: number,
     epoch: number,
   ): Promise<void> {
     const reader = new FileWindowReader(
       file.source,
-      0,
+      start,
       Math.max(chunkSize, this.tuning.readWindowSize),
-      offset,
+      end,
     );
     for (
       let window = await reader.next();
@@ -961,11 +1540,45 @@ export class PeerTransfer {
     }
   }
 
+  private hashCheckpoint(
+    fileId: string,
+    targetOffset: number,
+  ): HashCheckpoint | undefined {
+    const checkpoints = this.hashCheckpoints.get(fileId);
+    if (!checkpoints) return undefined;
+    return selectHashCheckpoint(
+      [...checkpoints].map(([offset, state]) => ({ offset, state })),
+      targetOffset,
+    );
+  }
+
+  private recordHashCheckpoint(
+    fileId: string,
+    offset: number,
+    state: Uint8Array,
+  ): void {
+    let checkpoints = this.hashCheckpoints.get(fileId);
+    if (!checkpoints) {
+      checkpoints = new Map();
+      this.hashCheckpoints.set(fileId, checkpoints);
+    }
+    checkpoints.set(offset, state);
+    if (checkpoints.size <= MAX_HASH_CHECKPOINTS) return;
+
+    let smallestOffset = Number.POSITIVE_INFINITY;
+    for (const candidate of checkpoints.keys())
+      smallestOffset = Math.min(smallestOffset, candidate);
+    checkpoints.delete(smallestOffset);
+  }
+
   private assertTransferEpoch(epoch: number): void {
     if (epoch !== this.transferEpoch) throw new RecoveryInterrupted();
   }
 
-  private async handleFrame(frame: ArrayBuffer): Promise<void> {
+  private async handleFrame(
+    frame: ArrayBuffer,
+    generation = this.connectionGeneration,
+  ): Promise<void> {
     if (
       this.cancelled ||
       this.role !== "receiver" ||
@@ -973,13 +1586,18 @@ export class PeerTransfer {
       !this.sink
     )
       return;
+    if (generation !== this.connectionGeneration) return;
     const view = new DataView(frame);
     if (frame.byteLength < HEADER_BYTES || view.getUint32(0) !== FRAME_MAGIC)
       throw new Error("Invalid transfer frame");
     const fileIndex = view.getUint32(4);
     const offset = Number(view.getBigUint64(8));
     const payloadLength = view.getUint32(16);
-    if (payloadLength !== frame.byteLength - HEADER_BYTES)
+    if (
+      !Number.isSafeInteger(offset) ||
+      payloadLength === 0 ||
+      payloadLength !== frame.byteLength - HEADER_BYTES
+    )
       throw new Error("Invalid transfer frame length");
     const file = this.manifest.files[fileIndex];
     if (!file || offset + payloadLength > file.size)
@@ -987,22 +1605,55 @@ export class PeerTransfer {
     const expectedOffset = this.receivedOffsets.get(file.id);
     if (expectedOffset === undefined)
       throw new Error("Received file data before the destination was ready");
-    if (offset !== expectedOffset)
-      throw new Error(
-        `Unexpected file offset: expected ${expectedOffset}, received ${offset}`,
-      );
+    // The sender stops enqueueing new frames when it receives pause-state, but
+    // SCTP/WebSocket may already have delivered a bounded number of frames to
+    // this browser. Gate the receiver as well so paused bytes are not written,
+    // hashed, acknowledged, or reflected in progress until both peers resume.
+    const paused = this.pauseBarrier();
+    if (paused) await paused;
+    if (this.cancelled || generation !== this.connectionGeneration) return;
+
+    if (offset < expectedOffset) {
+      if (offset + payloadLength <= expectedOffset) return;
+      throw new Error("Transfer frame overlaps committed file data");
+    }
+    if (offset > expectedOffset) {
+      this.queuePendingReceiveFrame(file.id, expectedOffset, offset, frame);
+      return;
+    }
+
+    await this.commitReceivedFrame(file, offset, frame, generation);
+    let nextOffset = this.receivedOffsets.get(file.id) ?? expectedOffset;
+    const pending = this.pendingReceiveFrames.get(file.id);
+    while (pending) {
+      const nextFrame = pending.get(nextOffset);
+      if (!nextFrame) break;
+      pending.delete(nextOffset);
+      this.pendingReceiveBytes -= nextFrame.byteLength;
+      await this.commitReceivedFrame(file, nextOffset, nextFrame, generation);
+      if (this.cancelled || generation !== this.connectionGeneration) return;
+      nextOffset = this.receivedOffsets.get(file.id) ?? nextOffset;
+    }
+    if (pending?.size === 0) this.pendingReceiveFrames.delete(file.id);
+    await this.maybeVerifyReceivedFile(file.id);
+  }
+
+  private async commitReceivedFrame(
+    file: TransferFile,
+    offset: number,
+    frame: ArrayBuffer,
+    generation: number,
+  ): Promise<void> {
+    const payloadLength = frame.byteLength - HEADER_BYTES;
+    if (this.cancelled || generation !== this.connectionGeneration) return;
+    const sink = this.sink;
+    if (!sink) throw new Error("Transfer destination is no longer available");
+
     const payload = new Uint8Array(frame, HEADER_BYTES, payloadLength);
-    const hashBuffer = payload.slice().buffer;
-    await Promise.all([
-      this.sink.write(file.id, payload),
-      this.hash.enqueueUpdate(
-        file.id,
-        hashBuffer,
-        0,
-        hashBuffer.byteLength,
-        this.tuning.hashPipelineDepth,
-      ),
-    ]);
+    // Copy into the bounded hash batch while destination I/O proceeds in
+    // parallel, so neither hashing nor storage adds a per-frame serial stall.
+    const hashReady = this.receiveHash.append(file.id, payload);
+    await Promise.all([sink.write(file.id, payload), hashReady]);
     const nextOffset = offset + payloadLength;
     this.receivedOffsets.set(file.id, nextOffset);
     this.emitProgress(file.id, nextOffset, file.size);
@@ -1013,7 +1664,8 @@ export class PeerTransfer {
     const now = performance.now();
     if (
       nextOffset === file.size ||
-      nextOffset - lastAck.offset >= MIB ||
+      nextOffset - lastAck.offset >=
+        Math.max(64 * KIB, Math.min(MIB, this.tuning.receiveWindowSize / 2)) ||
       now - lastAck.at >= this.tuning.progressIntervalMs
     ) {
       this.sendTransferControl({
@@ -1023,7 +1675,48 @@ export class PeerTransfer {
       });
       this.sentProgressAcks.set(file.id, { offset: nextOffset, at: now });
     }
-    await this.maybeVerifyReceivedFile(file.id);
+  }
+
+  private queuePendingReceiveFrame(
+    fileId: string,
+    expectedOffset: number,
+    offset: number,
+    frame: ArrayBuffer,
+  ): void {
+    if (offset - expectedOffset > this.tuning.receiveWindowSize)
+      throw new Error("Out-of-order transfer frame exceeds the receive window");
+    let pending = this.pendingReceiveFrames.get(fileId);
+    if (!pending) {
+      pending = new Map();
+      this.pendingReceiveFrames.set(fileId, pending);
+    }
+    const existing = pending.get(offset);
+    if (existing) {
+      if (existing.byteLength !== frame.byteLength)
+        throw new Error("Conflicting duplicate transfer frame");
+      return;
+    }
+    const end = offset + frame.byteLength - HEADER_BYTES;
+    for (const [pendingOffset, pendingFrame] of pending) {
+      const pendingEnd = pendingOffset + pendingFrame.byteLength - HEADER_BYTES;
+      if (offset < pendingEnd && pendingOffset < end)
+        throw new Error("Overlapping out-of-order transfer frames");
+    }
+    if (
+      this.pendingReceiveBytes + frame.byteLength >
+      this.tuning.receiveWindowSize + MAX_INTEROPERABLE_FRAME_BYTES
+    )
+      throw new Error("Out-of-order transfer buffer exceeded its safe limit");
+    pending.set(offset, frame);
+    this.pendingReceiveBytes += frame.byteLength;
+  }
+
+  private clearPendingReceiveFrames(fileId: string): void {
+    const pending = this.pendingReceiveFrames.get(fileId);
+    if (!pending) return;
+    for (const frame of pending.values())
+      this.pendingReceiveBytes -= frame.byteLength;
+    this.pendingReceiveFrames.delete(fileId);
   }
 
   private async maybeVerifyReceivedFile(fileId: string): Promise<void> {
@@ -1040,6 +1733,7 @@ export class PeerTransfer {
     this.pendingFileCompletions.delete(fileId);
     this.verifyingFiles.add(fileId);
     try {
+      await this.receiveHash.flush(fileId);
       const actual = await this.hash.digest(fileId);
       if (actual !== expected) {
         this.sendControl({
@@ -1071,7 +1765,7 @@ export class PeerTransfer {
     try {
       this.sendControl(message);
     } catch {
-      this.scheduleRecovery(0);
+      this.recoverFromDataPathFailure();
       throw new RecoveryInterrupted();
     }
   }
@@ -1081,26 +1775,38 @@ export class PeerTransfer {
     const reason = this.localPauseReason();
     this.sendControl(
       reason
-        ? { type: "pause-state", paused, reason }
-        : { type: "pause-state", paused },
+        ? {
+            type: "pause-state",
+            paused,
+            reason,
+            revision: this.localPauseRevision,
+          }
+        : {
+            type: "pause-state",
+            paused,
+            revision: this.localPauseRevision,
+          },
     );
   }
 
-  private bufferBarrier(): Promise<void> | undefined {
-    const channel = this.dataChannel;
-    if (!channel || channel.bufferedAmount <= this.highWaterMark()) return;
+  private bufferBarrier(channel: RTCDataChannel): Promise<void> | undefined {
+    if (channel.bufferedAmount <= this.sendQueueLimitPerLane()) return;
     return new Promise<void>((resolve, reject) => {
+      const resumeThreshold = channel.bufferedAmountLowThreshold;
       let lastBufferedAmount = channel.bufferedAmount;
       let lastDecreaseAt = performance.now();
       const checkTimer = window.setInterval(() => {
-        if (channel !== this.dataChannel || channel.readyState !== "open") {
+        if (
+          !this.dataChannels.includes(channel) ||
+          channel.readyState !== "open"
+        ) {
           cleanup();
           this.scheduleRecovery(0);
           reject(new RecoveryInterrupted());
           return;
         }
         const now = performance.now();
-        if (channel.bufferedAmount <= this.highWaterMark()) {
+        if (isSendQueueLow(channel.bufferedAmount, resumeThreshold)) {
           cleanup();
           resolve();
           return;
@@ -1117,11 +1823,10 @@ export class PeerTransfer {
         }
         if (now - lastDecreaseAt >= 15_000) {
           cleanup();
-          this.events.onStatus("disconnected");
-          this.scheduleRecovery(0);
+          this.recoverFromDataPathFailure();
           reject(new RecoveryInterrupted());
         }
-      }, 1_000);
+      }, SEND_QUEUE_POLL_INTERVAL_MS);
       const onLow = () => {
         cleanup();
         resolve();
@@ -1132,6 +1837,37 @@ export class PeerTransfer {
       };
       channel.addEventListener("bufferedamountlow", onLow, { once: true });
     });
+  }
+
+  private async receiverWindowBarrier(
+    fileId: string,
+    nextOffset: number,
+    receiveWindowSize: number,
+    epoch: number,
+  ): Promise<void> {
+    while (
+      !isReceiverWindowAvailable(
+        nextOffset,
+        this.acknowledgedOffsets.get(fileId) ?? 0,
+        receiveWindowSize,
+      )
+    ) {
+      await new Promise<void>((resolve, reject) =>
+        this.receiveWindowWaiters.add({ resolve, reject }),
+      );
+      this.assertTransferEpoch(epoch);
+      if (this.cancelled) return;
+    }
+  }
+
+  private resolveReceiveWindowWaiters(): void {
+    for (const waiter of this.receiveWindowWaiters) waiter.resolve();
+    this.receiveWindowWaiters.clear();
+  }
+
+  private rejectReceiveWindowWaiters(error: Error): void {
+    for (const waiter of this.receiveWindowWaiters) waiter.reject(error);
+    this.receiveWindowWaiters.clear();
   }
 
   private pauseBarrier(): Promise<void> | undefined {
@@ -1158,16 +1894,21 @@ export class PeerTransfer {
     return undefined;
   }
 
+  private localPauseSignature(): string {
+    return `${this.localPauseReasons.size > 0}:${this.localPauseReason() ?? ""}`;
+  }
+
   private publishPauseState(): void {
     const state = this.currentPauseState();
-    const signature = `${state.local}:${state.remote}`;
+    const signature = `${state.local}:${state.remote}:${state.localReason ?? ""}:${state.remoteReason ?? ""}`;
     if (signature === this.lastPauseState) return;
-    const wasPaused = this.lastPauseState !== "false:false";
+    const wasPaused = !this.lastPauseState.startsWith("false:false:");
     this.lastPauseState = signature;
 
     if (!wasPaused && state.paused) this.transferRate.reset();
     else if (wasPaused && !state.paused) {
       this.transferRate.reset();
+      this.lastPayloadProgressAt = performance.now();
       for (const waiter of this.pauseWaiters) waiter.resolve();
       this.pauseWaiters.clear();
     }
@@ -1177,7 +1918,55 @@ export class PeerTransfer {
   private setActive(active: boolean): void {
     if (this.active === active) return;
     this.active = active;
+    if (active) this.startPayloadWatchdog();
+    else this.stopPayloadWatchdog();
     this.events.onActiveChange(active);
+  }
+
+  private notePayloadSent(fileId: string, offset: number): void {
+    this.lastSentOffsets.set(fileId, offset);
+    if (this.payloadProgressExpected) return;
+    this.payloadProgressExpected = true;
+    this.lastPayloadProgressAt = performance.now();
+  }
+
+  private notePayloadAcknowledged(fileId: string, offset: number): void {
+    this.lastPayloadProgressAt = performance.now();
+    this.payloadProgressExpected =
+      offset < (this.lastSentOffsets.get(fileId) ?? offset);
+  }
+
+  private startPayloadWatchdog(): void {
+    if (this.role !== "sender" || this.payloadWatchdogTimer) return;
+    this.lastPayloadProgressAt = performance.now();
+    this.payloadWatchdogTimer = window.setInterval(() => {
+      const now = performance.now();
+      const paused = this.currentPauseState().paused;
+      if (paused || document.hidden) {
+        this.lastPayloadProgressAt = now;
+        return;
+      }
+      if (
+        isPayloadProgressStalled(
+          this.payloadProgressExpected,
+          this.lastPayloadProgressAt,
+          now,
+          paused,
+          document.hidden,
+        )
+      ) {
+        this.payloadProgressExpected = false;
+        this.recoverFromDataPathFailure();
+      }
+    }, PAYLOAD_WATCHDOG_INTERVAL_MS);
+  }
+
+  private stopPayloadWatchdog(): void {
+    if (this.payloadWatchdogTimer)
+      window.clearInterval(this.payloadWatchdogTimer);
+    this.payloadWatchdogTimer = undefined;
+    this.payloadProgressExpected = false;
+    this.lastSentOffsets.clear();
   }
 
   private resetProgressClock(): void {
@@ -1223,18 +2012,56 @@ export class PeerTransfer {
     else waiter.resolve();
   }
 
-  private highWaterMark(): number {
-    return this.tuning.highWaterMark;
+  private sendQueueLimit(): number {
+    return routeSendQueueLimit(
+      this.tuning.sendQueueLimit,
+      this.webRtcTransportKind,
+      this.pathRoundTripTimeMs,
+    );
+  }
+
+  private sendQueueLimitPerLane(): number {
+    return Math.max(
+      256 * KIB,
+      Math.floor(this.sendQueueLimit() / this.expectedDataLaneCount),
+    );
+  }
+
+  private dataLanesReady(): boolean {
+    for (let index = 0; index < this.expectedDataLaneCount; index += 1) {
+      if (this.dataChannels[index]?.readyState !== "open") return false;
+    }
+    return true;
+  }
+
+  private connectionsReady(): boolean {
+    if (
+      this.pc.connectionState !== "connected" ||
+      this.controlChannel?.readyState !== "open" ||
+      !this.dataLanesReady()
+    )
+      return false;
+    return (
+      this.expectedDataLaneCount === 1 ||
+      this.auxiliaryLane?.pc.connectionState === "connected"
+    );
+  }
+
+  private nextDataChannel(): RTCDataChannel | undefined {
+    if (!this.dataLanesReady()) return undefined;
+    const laneIndex = this.sendLaneCursor % this.expectedDataLaneCount;
+    this.sendLaneCursor += 1;
+    return this.dataChannels[laneIndex];
   }
 
   private chunkSize(): number {
-    const negotiated = this.pc.sctp?.maxMessageSize ?? 64 * 1024;
     const routeCap = routeChunkSizeCap(
       this.tuning.chunkSizeCap,
-      this.transportKind,
+      this.webRtcTransportKind,
+      this.pathRoundTripTimeMs,
     );
-    const maximum = negotiated === 0 ? routeCap : negotiated - HEADER_BYTES;
-    return Math.max(4 * KIB, Math.min(routeCap, maximum));
+    const negotiated = this.pc.sctp?.maxMessageSize ?? 64 * 1024;
+    return interoperablePayloadSize(routeCap, negotiated);
   }
 
   private emitProgress(
@@ -1291,9 +2118,13 @@ export class PeerTransfer {
     )
       return;
     if (
-      this.pc.connectionState === "connected" &&
-      this.controlChannel?.readyState === "open" &&
-      this.dataChannel?.readyState === "open"
+      canReuseConnectedTransport(
+        this.forceConnectionReset,
+        this.pc.connectionState,
+        this.controlChannel?.readyState,
+        this.dataChannel?.readyState,
+      ) &&
+      this.connectionsReady()
     ) {
       this.finishRecovery();
       return;
@@ -1307,16 +2138,28 @@ export class PeerTransfer {
       } else {
         const channelsClosed =
           !this.controlChannel ||
-          !this.dataChannel ||
+          !this.dataLanesReady() ||
           this.controlChannel.readyState === "closed" ||
           this.controlChannel.readyState === "closing" ||
-          this.dataChannel.readyState === "closed" ||
-          this.dataChannel.readyState === "closing";
+          this.dataChannels.some(
+            (channel) =>
+              channel?.readyState === "closed" ||
+              channel?.readyState === "closing",
+          );
         if (channelsClosed || this.forceConnectionReset) {
           this.forceConnectionReset = false;
           this.replaceConnection(this.connectionGeneration + 1, true);
-          await this.makeOffer(false, true);
-        } else await this.makeOffer(true, false);
+          await Promise.all([
+            this.makeOffer(false, true),
+            ...(this.auxiliaryLane ? [this.makeAuxiliaryOffer(true)] : []),
+          ]);
+        } else
+          await Promise.all([
+            this.makeOffer(true, false),
+            ...(this.auxiliaryLane
+              ? [this.makeAuxiliaryOffer(false, true)]
+              : []),
+          ]);
       }
     } catch {
       // A network switch often takes signaling and ICE down together. The next
@@ -1326,12 +2169,7 @@ export class PeerTransfer {
       this.recoveryAttempt += 1;
     }
 
-    if (
-      this.pc.connectionState === "connected" &&
-      this.controlChannel?.readyState === "open" &&
-      this.dataChannel?.readyState === "open"
-    )
-      this.finishRecovery();
+    if (this.connectionsReady()) this.finishRecovery();
     else this.scheduleRecovery();
   }
 
@@ -1356,8 +2194,7 @@ export class PeerTransfer {
         return;
       }
       if (now - this.lastPeerActivityAt >= 15_000) {
-        this.events.onStatus("disconnected");
-        this.scheduleRecovery(0);
+        this.recoverFromDataPathFailure();
         return;
       }
       try {
@@ -1376,12 +2213,14 @@ export class PeerTransfer {
     const state = this.pc.connectionState;
     if ((this.completed || this.cancelled) && state !== "connected") return;
     if (state === "connected") {
-      this.finishRecovery();
+      this.clearDirectConnectionCheck();
+      if (this.connectionsReady()) this.finishRecovery();
       window.setTimeout(() => void this.detectTransport(), 300);
     } else if (state === "disconnected") {
       this.events.onStatus("disconnected");
       this.scheduleRecovery();
     } else if (state === "failed") {
+      this.suggestRelay("unavailable");
       this.events.onStatus("failed");
       this.scheduleRecovery(0);
     } else if (state === "closed") {
@@ -1393,11 +2232,12 @@ export class PeerTransfer {
   }
 
   private async detectTransport(): Promise<void> {
+    const pc = this.pc;
+    const generation = this.connectionGeneration;
     try {
-      const stats = await this.pc.getStats();
-      let selected:
-        | (RTCStats & { localCandidateId?: string; remoteCandidateId?: string })
-        | undefined;
+      const stats = await pc.getStats();
+      if (pc !== this.pc || generation !== this.connectionGeneration) return;
+      let selected: CandidatePairStats | undefined;
       let selectedId: string | undefined;
       stats.forEach((report) => {
         if (report.type === "transport" && report.selectedCandidatePairId)
@@ -1407,33 +2247,88 @@ export class PeerTransfer {
           report.state === "succeeded" &&
           (report.nominated || report.selected)
         )
-          selected = report as RTCStats & {
-            localCandidateId?: string;
-            remoteCandidateId?: string;
-          };
+          selected = report as CandidatePairStats;
       });
       if (selectedId)
-        selected = stats.get(selectedId) as
-          | (RTCStats & {
-              localCandidateId?: string;
-              remoteCandidateId?: string;
-            })
-          | undefined;
+        selected = stats.get(selectedId) as CandidatePairStats | undefined;
+      const roundTripTimeMs =
+        typeof selected?.currentRoundTripTime === "number" &&
+        selected.currentRoundTripTime > 0
+          ? selected.currentRoundTripTime * 1_000
+          : undefined;
       if (!selected?.localCandidateId || !selected.remoteCandidateId)
-        return this.reportTransport("unknown");
+        return this.reportWebRtcTransport("unknown", roundTripTimeMs);
       const local = stats.get(selected.localCandidateId) as
         CandidateStats | undefined;
       const remote = stats.get(selected.remoteCandidateId) as
         CandidateStats | undefined;
-      this.reportTransport(classifyTransport(local, remote));
+      this.reportWebRtcTransport(
+        classifyTransport(local, remote),
+        roundTripTimeMs,
+      );
     } catch {
-      this.reportTransport("unknown");
+      this.reportWebRtcTransport("unknown");
     }
   }
 
-  private reportTransport(transport: TransportKind): void {
-    this.transportKind = transport;
+  private reportWebRtcTransport(
+    transport: TransportKind,
+    roundTripTimeMs?: number,
+  ): void {
+    this.webRtcTransportKind = transport;
+    this.pathRoundTripTimeMs = roundTripTimeMs;
+    for (const channel of this.dataChannels) {
+      if (channel)
+        channel.bufferedAmountLowThreshold = this.sendQueueLimitPerLane() / 2;
+    }
     this.events.onTransport(transport);
+  }
+
+  private recoverFromDataPathFailure(): void {
+    if (this.closed || this.cancelled || this.completed) return;
+    this.suggestRelay("stalled");
+    this.interruptTransferForRecovery();
+    this.forceConnectionReset = true;
+    this.events.onStatus("disconnected");
+    this.scheduleRecovery(0);
+  }
+
+  private startDirectConnectionCheck(): void {
+    this.clearDirectConnectionCheck();
+    this.directConnectionTimer = window.setTimeout(() => {
+      this.directConnectionTimer = undefined;
+      if (this.pc.connectionState !== "connected") this.recover(true);
+    }, DIRECT_CONNECTION_CHECK_MS);
+  }
+
+  private clearDirectConnectionCheck(): void {
+    if (this.directConnectionTimer)
+      window.clearTimeout(this.directConnectionTimer);
+    this.directConnectionTimer = undefined;
+  }
+
+  private suggestRelay(reason: RelaySuggestionReason): void {
+    if (
+      !this.relayAvailable ||
+      this.icePolicy === "relay" ||
+      this.relaySuggestionReported ||
+      this.closed ||
+      this.cancelled ||
+      this.completed
+    )
+      return;
+    this.relaySuggestionReported = true;
+    this.events.onRelaySuggested(reason);
+  }
+
+  private activatePreparedRelay(): void {
+    if (this.icePolicy === "relay") return;
+    if (!this.preparedRelayIceServers)
+      throw new Error("The relay is not prepared");
+    this.iceServers = this.preparedRelayIceServers;
+    this.preparedRelayIceServers = undefined;
+    this.icePolicy = "relay";
+    this.clearDirectConnectionCheck();
   }
 
   private fail(error: unknown, fallback: string): void {
@@ -1460,34 +2355,4 @@ export function makeFrame(
   view.setUint32(16, bytes.byteLength);
   new Uint8Array(frame, HEADER_BYTES).set(bytes);
   return frame;
-}
-
-function validateManifest(manifest: TransferManifest): void {
-  if (
-    !manifest.transferId ||
-    manifest.files.length === 0 ||
-    manifest.files.length > 100
-  ) {
-    throw new Error("Peer sent an invalid file manifest");
-  }
-  const ids = new Set<string>();
-  let total = 0;
-  for (const file of manifest.files) {
-    if (
-      !file.id ||
-      ids.has(file.id) ||
-      !file.name ||
-      file.name.length > 255 ||
-      !Number.isSafeInteger(file.size) ||
-      file.size < 0
-    ) {
-      throw new Error("Peer sent invalid file metadata");
-    }
-    ids.add(file.id);
-    total += file.size;
-    if (!Number.isSafeInteger(total))
-      throw new Error("Transfer size is outside the supported range");
-  }
-  if (total !== manifest.totalBytes)
-    throw new Error("Transfer manifest total does not match its files");
 }

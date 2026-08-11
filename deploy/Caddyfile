@@ -1,9 +1,22 @@
 {$DOMAIN} {
 	encode zstd gzip
-	reverse_proxy app:3000
+	reverse_proxy {
+		dynamic a app 3000 {
+			refresh 5s
+		}
+		# WebSockets stay on one upstream naturally. HTTPS signaling fallback
+		# sends a high-entropy session header so its short poll/send requests are
+		# routed to the same replica; requests without the header use least_conn.
+		lb_policy header X-Signal-Session {
+			fallback least_conn
+		}
+		fail_duration 30s
+		max_fails 2
+	}
 
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 		-Server
 	}
 }

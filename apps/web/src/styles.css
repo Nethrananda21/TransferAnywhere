@@ -397,6 +397,12 @@ footer {
   position: relative;
   overflow: hidden;
 }
+.picker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
 .native-file-picker input {
   position: absolute;
   inset: 0;
@@ -542,6 +548,34 @@ footer {
   display: flex;
   gap: 8px;
 }
+.relay-choice {
+  margin-top: 14px;
+  padding: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  background: #fffdf7;
+  border-color: #eadba9;
+}
+.relay-choice-copy {
+  max-width: 680px;
+}
+.relay-choice h2 {
+  margin: 3px 0 5px;
+  font-size: 18px;
+}
+.relay-choice p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.relay-choice-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+}
 
 .overview {
   margin-top: 14px;
@@ -589,6 +623,7 @@ footer {
   background: #fff9e9;
   border-color: #eadba9;
 }
+
 .progress-track {
   height: 6px;
   margin: 22px 0 9px;
@@ -929,6 +964,13 @@ footer {
     grid-column: 1 / -1;
   }
   .approval-actions .button {
+    flex: 1;
+  }
+  .relay-choice {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .relay-choice-actions .button {
     flex: 1;
   }
   .overview {

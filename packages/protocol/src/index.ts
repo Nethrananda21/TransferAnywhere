@@ -2,144 +2,392 @@ import { z } from "zod";
 
 export const ROOM_TTL_SECONDS = 10 * 60;
 export const MAX_SIGNAL_BYTES = 96 * 1024;
+export const MAX_CONTROL_BYTES = 64 * 1024;
 
+const safeInteger = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const textEncoder = new TextEncoder();
 const deviceName = z.string().trim().min(1).max(48);
-const roomCode = z.string().regex(/^\d{6}$/);
-const token = z.string().min(32).max(128);
+const roomCode = z.string().regex(/^\d{6}$/u);
+const token = z.string().regex(/^[A-Za-z0-9_-]{32,128}$/u);
+export const pairingPublicKeySchema = z.string().regex(/^[A-Za-z0-9_-]{87}$/u);
+const encryptedSignal = z
+  .string()
+  .min(32)
+  .max(MAX_SIGNAL_BYTES - 128);
 
-export const clientMessageSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("create-room"), deviceName }),
-  z.object({ type: z.literal("join-room"), code: roomCode, deviceName }),
-  z.object({
-    type: z.literal("approve-join"),
-    requestId: token,
-    approved: z.boolean(),
-  }),
-  z.object({ type: z.literal("resume"), sessionToken: token }),
-  z.object({
-    type: z.literal("signal"),
-    data: z.union([
-      z.object({
-        kind: z.literal("description"),
-        generation: z.number().int().min(0).max(10_000).optional(),
-        reset: z.boolean().optional(),
-        description: z.object({
+export const signalDataSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("description"),
+      generation: z.number().int().min(0).max(10_000).optional(),
+      lane: z.number().int().min(0).max(1).optional(),
+      reset: z.boolean().optional(),
+      icePolicy: z.enum(["direct", "relay"]).optional(),
+      description: z
+        .object({
           type: z.enum(["offer", "answer", "pranswer", "rollback"]),
           sdp: z
             .string()
             .max(64 * 1024)
             .optional(),
-        }),
-      }),
-      z.object({
-        kind: z.literal("candidate"),
-        generation: z.number().int().min(0).max(10_000).optional(),
-        candidate: z
-          .object({
-            candidate: z.string().max(8 * 1024),
-            sdpMid: z.string().max(128).nullable().optional(),
-            sdpMLineIndex: z
-              .number()
-              .int()
-              .min(0)
-              .max(65_535)
-              .nullable()
-              .optional(),
-            usernameFragment: z.string().max(256).nullable().optional(),
-          })
-          .nullable(),
-      }),
-    ]),
-  }),
-  z.object({ type: z.literal("leave") }),
-  z.object({ type: z.literal("request-recovery") }),
-  z.object({ type: z.literal("ping"), at: z.number() }),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("candidate"),
+      generation: z.number().int().min(0).max(10_000).optional(),
+      lane: z.number().int().min(0).max(1).optional(),
+      candidate: z
+        .object({
+          candidate: z.string().max(8 * 1024),
+          sdpMid: z.string().max(128).nullable().optional(),
+          sdpMLineIndex: z
+            .number()
+            .int()
+            .min(0)
+            .max(65_535)
+            .nullable()
+            .optional(),
+          usernameFragment: z.string().max(256).nullable().optional(),
+        })
+        .strict()
+        .nullable(),
+    })
+    .strict(),
+]);
+
+export type SignalData = z.infer<typeof signalDataSchema>;
+
+export const clientMessageSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("create-room"),
+      deviceName,
+      publicKey: pairingPublicKeySchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("join-room"),
+      code: roomCode,
+      deviceName,
+      publicKey: pairingPublicKeySchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("approve-join"),
+      requestId: token,
+      approved: z.boolean(),
+    })
+    .strict(),
+  z.object({ type: z.literal("resume"), sessionToken: token }).strict(),
+  z.object({ type: z.literal("signal"), payload: encryptedSignal }).strict(),
+  z.object({ type: z.literal("leave") }).strict(),
+  z.object({ type: z.literal("request-recovery") }).strict(),
+  z.object({ type: z.literal("relay-choice"), approved: z.boolean() }).strict(),
+  z.object({ type: z.literal("relay-ready") }).strict(),
+  z.object({ type: z.literal("ping"), at: safeInteger }).strict(),
 ]);
 
 export type ClientMessage = z.infer<typeof clientMessageSchema>;
 
-export type IceServerConfig = {
-  urls: string | string[];
-  username?: string;
-  credential?: string;
-};
+const iceServerSchema = z
+  .object({
+    urls: z.union([
+      z.string().min(1).max(2048),
+      z.array(z.string().min(1).max(2048)).min(1).max(16),
+    ]),
+    username: z.string().max(512).optional(),
+    credential: z.string().max(512).optional(),
+  })
+  .strict();
 
-export type ServerMessage =
-  | {
-      type: "room-created";
-      code: string;
-      sessionToken: string;
-      expiresAt: number;
-    }
-  | {
-      type: "join-pending";
-      requestId: string;
-      sessionToken: string;
-      phrase: string;
-      expiresAt: number;
-    }
-  | {
-      type: "join-request";
-      requestId: string;
-      deviceName: string;
-      phrase: string;
-    }
-  | { type: "peer-approved"; role: "sender" | "receiver"; peerName: string }
-  | { type: "join-rejected"; reason: string }
-  | { type: "resumed"; role: "sender" | "receiver"; peerConnected: boolean }
-  | { type: "peer-online" }
-  | { type: "recovery-requested" }
-  | { type: "signal"; data: Extract<ClientMessage, { type: "signal" }>["data"] }
-  | { type: "peer-left"; reason: string }
-  | { type: "error"; code: string; message: string }
-  | { type: "pong"; at: number };
+export type IceServerConfig = z.infer<typeof iceServerSchema>;
 
-export type TransferFile = {
-  id: string;
-  name: string;
-  size: number;
-  type: string;
-  lastModified: number;
-};
+const iceAccessSchema = z
+  .object({
+    policy: z.enum(["direct", "relay"]),
+    iceServers: z.array(iceServerSchema).max(16),
+    expiresAt: safeInteger,
+    reconnectGraceSeconds: z.number().int().min(15).max(600),
+    relayAvailable: z.boolean().optional(),
+  })
+  .strict();
 
-export type TransferManifest = {
-  transferId: string;
-  files: TransferFile[];
-  totalBytes: number;
-};
+export type IceAccess = z.infer<typeof iceAccessSchema>;
 
-export type TransferControlMessage =
-  | { type: "manifest"; manifest: TransferManifest }
-  | {
-      type: "ready";
-      transferId: string;
-      offsets: Record<string, number>;
-      verifiedFileIds?: string[];
+export const serverMessageSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("room-created"),
+      code: roomCode,
+      sessionToken: token,
+      expiresAt: safeInteger,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("join-pending"),
+      requestId: token,
+      sessionToken: token,
+      senderPublicKey: pairingPublicKeySchema,
+      expiresAt: safeInteger,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("join-request"),
+      requestId: token,
+      deviceName,
+      receiverPublicKey: pairingPublicKeySchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("peer-approved"),
+      role: z.enum(["sender", "receiver"]),
+      peerName: deviceName,
+      peerPublicKey: pairingPublicKeySchema,
+      ice: iceAccessSchema,
+    })
+    .strict(),
+  z
+    .object({ type: z.literal("join-rejected"), reason: z.string().max(512) })
+    .strict(),
+  z
+    .object({
+      type: z.literal("resumed"),
+      role: z.enum(["sender", "receiver"]),
+      sessionToken: token,
+      peerConnected: z.boolean(),
+      peerName: deviceName.optional(),
+      peerPublicKey: pairingPublicKeySchema.optional(),
+      ice: iceAccessSchema.optional(),
+    })
+    .strict(),
+  z.object({ type: z.literal("peer-online") }).strict(),
+  z.object({ type: z.literal("recovery-requested") }).strict(),
+  z
+    .object({
+      type: z.literal("relay-requested"),
+      peerName: deviceName,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("relay-preparing"),
+      ice: iceAccessSchema,
+    })
+    .strict(),
+  z.object({ type: z.literal("relay-switch") }).strict(),
+  z.object({ type: z.literal("relay-declined") }).strict(),
+  z.object({ type: z.literal("signal"), payload: encryptedSignal }).strict(),
+  z
+    .object({ type: z.literal("peer-left"), reason: z.string().max(512) })
+    .strict(),
+  z
+    .object({
+      type: z.literal("error"),
+      code: z.string().regex(/^[A-Z0-9_]{1,64}$/u),
+      message: z.string().max(512),
+    })
+    .strict(),
+  z.object({ type: z.literal("pong"), at: safeInteger }).strict(),
+]);
+
+export type ServerMessage = z.infer<typeof serverMessageSchema>;
+
+const transferFileSchema = z
+  .object({
+    id: z.string().uuid(),
+    name: z.string().min(1).max(255),
+    relativePath: z
+      .string()
+      .min(1)
+      .max(1024)
+      .refine((path) => {
+        const segments = path.split("/");
+        return (
+          !path.startsWith("/") &&
+          !path.endsWith("/") &&
+          !path.includes("\\") &&
+          segments.every(
+            (segment) =>
+              Boolean(segment) &&
+              segment !== "." &&
+              segment !== ".." &&
+              segment.length <= 255,
+          )
+        );
+      }, "Invalid relative file path")
+      .optional(),
+    size: safeInteger,
+    type: z.string().max(255),
+    lastModified: safeInteger,
+  })
+  .strict()
+  .refine(
+    (file) =>
+      !file.relativePath || file.relativePath.split("/").at(-1) === file.name,
+    "Relative path must end with the file name",
+  );
+
+export type TransferFile = z.infer<typeof transferFileSchema>;
+
+const transferManifestSchema = z
+  .object({
+    transferId: z.string().uuid(),
+    files: z.array(transferFileSchema).min(1).max(100),
+    totalBytes: safeInteger,
+  })
+  .strict()
+  .superRefine((manifest, context) => {
+    const ids = new Set<string>();
+    let totalBytes = 0;
+    for (const file of manifest.files) {
+      if (ids.has(file.id)) {
+        context.addIssue({
+          code: "custom",
+          message: "File identifiers must be unique",
+          path: ["files"],
+        });
+        return;
+      }
+      ids.add(file.id);
+      totalBytes += file.size;
+      if (!Number.isSafeInteger(totalBytes)) {
+        context.addIssue({
+          code: "custom",
+          message: "Transfer size is outside the supported range",
+          path: ["totalBytes"],
+        });
+        return;
+      }
     }
-  | { type: "file-start"; fileId: string; offset: number }
-  | { type: "file-ready"; fileId: string; offset: number }
-  | { type: "file-complete"; fileId: string; sha256: string }
-  | { type: "file-verified"; fileId: string }
-  | { type: "file-failed"; fileId: string; reason: string }
-  | { type: "progress-ack"; fileId: string; offset: number }
-  | { type: "pause-state"; paused: boolean; reason?: "user" | "background" }
-  | { type: "peer-ping"; at: number }
-  | { type: "peer-pong"; at: number }
-  | { type: "transfer-complete"; transferId: string }
-  | { type: "cancel"; reason: string };
+    if (totalBytes !== manifest.totalBytes)
+      context.addIssue({
+        code: "custom",
+        message: "Transfer total does not match its files",
+        path: ["totalBytes"],
+      });
+  });
+
+export type TransferManifest = z.infer<typeof transferManifestSchema>;
+
+const offsetsSchema = z
+  .record(z.string().uuid(), safeInteger)
+  .refine((value) => Object.keys(value).length <= 100, "Too many file offsets");
+
+export const transferControlSchema = z.discriminatedUnion("type", [
+  z
+    .object({ type: z.literal("manifest"), manifest: transferManifestSchema })
+    .strict(),
+  z
+    .object({
+      type: z.literal("ready"),
+      transferId: z.string().uuid(),
+      offsets: offsetsSchema,
+      verifiedFileIds: z.array(z.string().uuid()).max(100).optional(),
+      // Optional so an upgraded sender still accepts a ready message from an
+      // already-open receiver. New receivers advertise how much uncommitted
+      // payload they can safely absorb before the sender waits for progress.
+      receiveWindowBytes: z
+        .number()
+        .int()
+        .min(256 * 1024)
+        .max(16 * 1024 * 1024)
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("file-start"),
+      fileId: z.string().uuid(),
+      offset: safeInteger,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("file-ready"),
+      fileId: z.string().uuid(),
+      offset: safeInteger,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("file-complete"),
+      fileId: z.string().uuid(),
+      sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    })
+    .strict(),
+  z
+    .object({ type: z.literal("file-verified"), fileId: z.string().uuid() })
+    .strict(),
+  z
+    .object({
+      type: z.literal("file-failed"),
+      fileId: z.string().uuid(),
+      reason: z.string().min(1).max(256),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("progress-ack"),
+      fileId: z.string().uuid(),
+      offset: safeInteger,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("pause-state"),
+      paused: z.boolean(),
+      reason: z.enum(["user", "background"]).optional(),
+      // Revisions make state changes monotonic across ICE restarts and the
+      // direct-to-relay connection replacement. Optional for a rolling deploy
+      // where one already-open tab may still run the previous protocol.
+      revision: safeInteger.optional(),
+    })
+    .strict(),
+  z.object({ type: z.literal("peer-ping"), at: safeInteger }).strict(),
+  z.object({ type: z.literal("peer-pong"), at: safeInteger }).strict(),
+  z
+    .object({
+      type: z.literal("transfer-complete"),
+      transferId: z.string().uuid(),
+    })
+    .strict(),
+  z
+    .object({ type: z.literal("cancel"), reason: z.string().min(1).max(256) })
+    .strict(),
+]);
+
+export type TransferControlMessage = z.infer<typeof transferControlSchema>;
 
 export const encodeMessage = (
   message: ClientMessage | ServerMessage | TransferControlMessage,
 ) => JSON.stringify(message);
 
+function parseJson(input: string, maximumBytes: number): unknown {
+  if (textEncoder.encode(input).byteLength > maximumBytes)
+    throw new Error("Message is too large");
+  return JSON.parse(input) as unknown;
+}
+
 export function parseClientMessage(input: string): ClientMessage {
-  return clientMessageSchema.parse(JSON.parse(input) as unknown);
+  return clientMessageSchema.parse(parseJson(input, MAX_SIGNAL_BYTES));
 }
 
 export function parseServerMessage(input: string): ServerMessage {
-  return JSON.parse(input) as ServerMessage;
+  return serverMessageSchema.parse(parseJson(input, MAX_SIGNAL_BYTES));
+}
+
+export function parseSignalData(input: unknown): SignalData {
+  return signalDataSchema.parse(input);
 }
 
 export function parseTransferControl(input: string): TransferControlMessage {
-  return JSON.parse(input) as TransferControlMessage;
+  return transferControlSchema.parse(parseJson(input, MAX_CONTROL_BYTES));
 }
