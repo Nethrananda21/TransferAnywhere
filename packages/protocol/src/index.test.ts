@@ -73,6 +73,45 @@ describe("client protocol", () => {
     ).toThrow();
   });
 
+  it("accepts only bounded encrypted urgent transfer controls", () => {
+    const transferId = "1b908b12-5df0-48a5-a68e-1f97eb3ce483";
+    expect(
+      parseSignalData({
+        kind: "transfer-control",
+        transferId,
+        control: {
+          type: "pause-state",
+          paused: true,
+          reason: "user",
+          revision: 4,
+        },
+      }),
+    ).toEqual({
+      kind: "transfer-control",
+      transferId,
+      control: {
+        type: "pause-state",
+        paused: true,
+        reason: "user",
+        revision: 4,
+      },
+    });
+    expect(() =>
+      parseSignalData({
+        kind: "transfer-control",
+        transferId: "not-a-transfer-id",
+        control: { type: "cancel", reason: "stopped" },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseSignalData({
+        kind: "transfer-control",
+        transferId,
+        control: { type: "cancel", reason: "x".repeat(257) },
+      }),
+    ).toThrow();
+  });
+
   it("accepts a receiver recovery request", () => {
     expect(parseClientMessage('{"type":"request-recovery"}')).toEqual({
       type: "request-recovery",

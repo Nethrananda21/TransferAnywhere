@@ -1,0 +1,367 @@
+---
+import type { ContentPage } from "../content/pages";
+import {
+  comparisonProviders,
+  comparisonReviewedAt,
+  comparisonRows,
+  comparisonSources,
+} from "../content/comparison";
+
+type Props = { page: ContentPage };
+const { page } = Astro.props;
+
+type CapabilityStatus = "supported" | "dependent" | "limited";
+type CapabilityValue = { status: CapabilityStatus; label: string };
+
+const statusSymbols: Record<CapabilityStatus, string> = {
+  supported: "✓",
+  dependent: "~",
+  limited: "—",
+};
+const compatibilityLegend: CapabilityValue[] = [
+  { status: "supported", label: "Supported" },
+  { status: "dependent", label: "Conditional" },
+  { status: "limited", label: "Limited" },
+];
+const compatibilityRows: Array<{ capability: string; browsers: CapabilityValue[] }> = [
+  {
+    capability: "WebRTC file transfer",
+    browsers: [
+      { status: "supported", label: "Supported" },
+      { status: "supported", label: "Supported" },
+      { status: "supported", label: "Supported" },
+    ],
+  },
+  {
+    capability: "Select individual files",
+    browsers: [
+      { status: "supported", label: "Supported" },
+      { status: "supported", label: "Supported" },
+      { status: "supported", label: "Supported" },
+    ],
+  },
+  {
+    capability: "Select a folder to send",
+    browsers: [
+      { status: "supported", label: "Current releases" },
+      { status: "supported", label: "Current releases" },
+      { status: "supported", label: "Current releases" },
+    ],
+  },
+  {
+    capability: "Choose receiving folder",
+    browsers: [
+      { status: "dependent", label: "Platform dependent" },
+      { status: "limited", label: "Browser Downloads" },
+      { status: "limited", label: "Browser Downloads" },
+    ],
+  },
+  {
+    capability: "Browser Downloads",
+    browsers: [
+      { status: "supported", label: "Supported" },
+      { status: "supported", label: "Supported" },
+      { status: "supported", label: "Supported" },
+    ],
+  },
+  {
+    capability: "Background continuity",
+    browsers: [
+      { status: "dependent", label: "Not guaranteed" },
+      { status: "dependent", label: "Not guaranteed" },
+      { status: "dependent", label: "Not guaranteed" },
+    ],
+  },
+  {
+    capability: "Large-file handling",
+    browsers: [
+      { status: "dependent", label: "Destination dependent" },
+      { status: "dependent", label: "Destination dependent" },
+      { status: "dependent", label: "Destination dependent" },
+    ],
+  },
+];
+---
+
+<section class={`page-overview page-overview--${page.slug}`} id="page-overview" aria-label={`${page.eyebrow} overview`}>
+  {
+    page.slug === "file-transfer-comparison" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Decision table</span>
+          <h2>Compare how each service moves, stores, and makes files available.</h2>
+        </div>
+        <p class="comparison-intro">
+          Use the six decision factors to choose between a live direct handoff, a temporary stored link, and a persistent cloud file.
+        </p>
+        <p class="table-scroll-hint">Scroll horizontally to compare all services.</p>
+        <div class="comparison-table-wrap" role="region" aria-label="File-transfer service comparison" tabindex="0">
+          <table class="comparison-table">
+            <caption class="visually-hidden">
+              AllFileGo, WeTransfer, Send Anywhere, and Google Drive compared across six file-transfer decisions
+            </caption>
+            <colgroup>
+              <col class="comparison-table__factor-column" />
+              <col class="comparison-table__allfilego-column" />
+              <col class="comparison-table__wetransfer-column" />
+              <col class="comparison-table__send-anywhere-column" />
+              <col class="comparison-table__google-drive-column" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">Decision factor</th>
+                {comparisonProviders.map((provider) => (
+                  <th scope="col" class={provider.id === "allfilego" ? "comparison-table__allfilego" : undefined}>
+                    {provider.name}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {comparisonRows.map((row) => (
+                <tr>
+                  <th scope="row">
+                    <strong class="comparison-factor">{row.factor}</strong>
+                    <small>{row.question}</small>
+                  </th>
+                  {comparisonProviders.map((provider) => {
+                    const value = row.values[provider.id];
+                    return (
+                      <td class={provider.id === "allfilego" ? "comparison-table__allfilego" : undefined}>
+                        <strong class="comparison-value">
+                          {value.marker && <span class="comparison-marker" aria-hidden="true">{value.marker}</span>}
+                          <span>{value.summary}</span>
+                        </strong>
+                        <small>{value.detail}</small>
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p class="overview-note comparison-speed-note">
+          <strong>Speed is not ranked:</strong> no shared benchmark can represent every device and network. AllFileGo speed is bounded by the slower device, browser, storage path, and negotiated route.
+        </p>
+        <div class="comparison-sources">
+          <p>
+            Facts reviewed <time datetime={comparisonReviewedAt}>18 August 2026</time>. Plans and product behavior can change; follow the source links for current details.
+          </p>
+          <ul aria-label="Comparison sources">
+            {comparisonSources.map((source) => (
+              <li><a href={source.href}>{source.label}<span aria-hidden="true">↗</span></a></li>
+            ))}
+          </ul>
+        </div>
+      </>
+    )
+  }
+
+  {
+    page.slug === "how-it-works" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Connection map</span>
+          <h2>The server introduces the browsers. The file takes the direct path.</h2>
+        </div>
+        <div class="connection-map" role="img" aria-label="The AllFileGo server exchanges signaling with the sender and receiver. File contents travel directly between the two browsers.">
+          <div class="map-node map-server">
+            <span>Coordination</span>
+            <strong>AllFileGo server</strong>
+            <small>Room, approval, ICE and SDP</small>
+          </div>
+          <div class="map-link map-link-left"><span>signaling</span></div>
+          <div class="map-link map-link-right"><span>signaling</span></div>
+          <div class="map-node map-sender">
+            <span>Device A</span>
+            <strong>Sender browser</strong>
+          </div>
+          <div class="map-node map-receiver">
+            <span>Device B</span>
+            <strong>Receiver browser</strong>
+          </div>
+          <div class="file-route"><span>Encrypted WebRTC file path</span></div>
+        </div>
+      </>
+    )
+  }
+
+  {
+    page.slug === "security" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Security layers</span>
+          <h2>Five checks protect pairing, transport, and finalization.</h2>
+        </div>
+        <ol class="principle-grid">
+          <li><span>01</span><strong>Short-lived rooms</strong><small>Pairing state expires automatically.</small></li>
+          <li><span>02</span><strong>Sender approval</strong><small>No file details are released first.</small></li>
+          <li><span>03</span><strong>Security-code check</strong><small>Both devices can compare the pairing.</small></li>
+          <li><span>04</span><strong>Encrypted transport</strong><small>WebRTC protects DataChannel traffic in transit.</small></li>
+          <li><span>05</span><strong>SHA-256 verification</strong><small>Incomplete or mismatched files are not finalized.</small></li>
+        </ol>
+      </>
+    )
+  }
+
+  {
+    page.slug === "browser-compatibility" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Capability matrix</span>
+          <h2>Core transfer is widely available. Destination controls still vary.</h2>
+        </div>
+        <div class="compatibility-legend" aria-label="Capability status key">
+          {
+            compatibilityLegend.map((item) => (
+              <span class={`capability-status capability-status--${item.status}`}>
+                <span class="capability-status__icon" aria-hidden="true">{statusSymbols[item.status]}</span>
+                {item.label}
+              </span>
+            ))
+          }
+        </div>
+        <p class="table-scroll-hint">Scroll horizontally to compare all browsers.</p>
+        <div class="compatibility-table-wrap" role="region" aria-label="Browser capability comparison" tabindex="0">
+          <table class="compatibility-table">
+            <caption class="visually-hidden">Current browser support for AllFileGo transfer capabilities</caption>
+            <thead>
+              <tr><th scope="col">Capability</th><th scope="col">Chrome / Edge</th><th scope="col">Firefox</th><th scope="col">Safari</th></tr>
+            </thead>
+            <tbody>
+              {
+                compatibilityRows.map((row) => (
+                  <tr>
+                    <th scope="row">{row.capability}</th>
+                    {row.browsers.map((item) => (
+                      <td>
+                        <span class={`capability-status capability-status--${item.status}`}>
+                          <span class="capability-status__icon" aria-hidden="true">{statusSymbols[item.status]}</span>
+                          {item.label}
+                        </span>
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </>
+    )
+  }
+
+  {
+    page.slug === "local-file-transfer" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Route comparison</span>
+          <h2>Same Wi-Fi helps only when the network allows devices to reach each other.</h2>
+        </div>
+        <div class="route-comparison">
+          <article><span>Preferred route</span><h3>Local network</h3><p>File data moves between the two browsers through the LAN or hotspot.</p><strong>Usually the lowest latency</strong></article>
+          <article><span>Fallback outcome</span><h3>Direct internet</h3><p>If a private route is unavailable, WebRTC may establish a direct public route.</p><strong>Limited by upload and path quality</strong></article>
+        </div>
+        <p class="overview-note"><strong>Common blockers:</strong> guest-network isolation, managed Wi-Fi policy, weak signal, congestion, and battery-saving modes.</p>
+      </>
+    )
+  }
+
+  {
+    page.slug === "send-large-files" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Streaming pipeline</span>
+          <h2>Large files move as bounded chunks, not as one in-memory object.</h2>
+        </div>
+        <ol class="pipeline">
+          <li><span>1</span><strong>Read</strong><small>A bounded window is read from the source.</small></li>
+          <li><span>2</span><strong>Transfer</strong><small>Backpressure limits queued DataChannel data.</small></li>
+          <li><span>3</span><strong>Write</strong><small>The receiver stages bytes at the destination.</small></li>
+          <li><span>4</span><strong>Verify</strong><small>Length and SHA-256 must match before completion.</small></li>
+        </ol>
+      </>
+    )
+  }
+
+  {
+    page.slug === "file-transfer-without-cloud" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Data boundary</span>
+          <h2>Coordination reaches AllFileGo. File contents do not.</h2>
+        </div>
+        <div class="boundary-grid">
+          <article class="boundary-server"><span>AllFileGo service</span><h3>Signaling only</h3><ul><li>Room state</li><li>Approval requests</li><li>Connection negotiation</li></ul></article>
+          <div class="boundary-rule" aria-hidden="true"><span>Trust boundary</span></div>
+          <article class="boundary-peers"><span>Approved browsers</span><h3>File path</h3><ul><li>Filenames and manifests</li><li>File bytes</li><li>Integrity results</li></ul></article>
+        </div>
+      </>
+    )
+  }
+
+  {
+    page.slug === "browser-to-browser-file-transfer" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Three-step transfer</span>
+          <h2>Pair the devices, approve the receiver, then transfer.</h2>
+        </div>
+        <ol class="transfer-steps">
+          <li><span>01</span><h3>Share</h3><p>Use the QR code, private link, or six-digit room code.</p></li>
+          <li><span>02</span><h3>Approve</h3><p>Compare the security code and accept the requesting device.</p></li>
+          <li><span>03</span><h3>Transfer</h3><p>Files stream through the WebRTC route and are verified on receipt.</p></li>
+        </ol>
+      </>
+    )
+  }
+
+  {
+    page.slug === "privacy" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Processing boundary</span>
+          <h2>The service processes connection data, not file payloads.</h2>
+        </div>
+        <div class="policy-columns">
+          <article><span>Processed for operation</span><h3>Connection metadata</h3><p>Short-lived room state, signaling, request information, and security telemetry needed to run the service.</p></article>
+          <article><span>Not accepted by the server</span><h3>File contents</h3><p>Selected file payloads remain in the participating browsers and use their negotiated WebRTC path.</p></article>
+        </div>
+      </>
+    )
+  }
+
+  {
+    page.slug === "about" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">Product principles</span>
+          <h2>One live transfer flow with clear security and network limits.</h2>
+        </div>
+        <ul class="product-principles">
+          <li><strong>Direct-first</strong><span>File contents follow the browser-to-browser route.</span></li>
+          <li><strong>Approval required</strong><span>The sender controls who can receive.</span></li>
+          <li><strong>Bounded memory</strong><span>Streaming keeps large transfers practical.</span></li>
+          <li><strong>Honest limits</strong><span>Routes and browser constraints are described plainly.</span></li>
+        </ul>
+      </>
+    )
+  }
+
+  {
+    page.slug === "terms" && (
+      <>
+        <div class="overview-heading">
+          <span class="overview-kicker">At a glance</span>
+          <h2>Use the service lawfully and verify the device you approve.</h2>
+        </div>
+        <div class="terms-summary">
+          <article><span>01</span><strong>Share only authorized files</strong><p>You must have the right to possess and send the material.</p></article>
+          <article><span>02</span><strong>Protect the pairing</strong><p>Compare the security code and reject unexpected requests.</p></article>
+          <article><span>03</span><strong>Expect network limits</strong><p>Availability depends on browsers, devices, and network policy.</p></article>
+        </div>
+      </>
+    )
+  }
+</section>

@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1.7
 FROM node:22.23.2-alpine AS build
+ARG PUBLIC_URL=https://allfilego.com
+ENV PUBLIC_URL=$PUBLIC_URL
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 RUN corepack enable

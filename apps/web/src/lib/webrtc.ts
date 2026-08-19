@@ -132,16 +132,19 @@ export function chooseTransferTuning(
 }
 
 /**
- * A second SCTP association gives capable Apple/browser senders an independent
- * congestion window. Keep one lane on modest devices so the optimization does
- * not multiply WebRTC CPU, socket, or memory overhead there.
+ * A second SCTP association gives the sender an independent congestion window.
+ * Keep it enabled on dual-core devices: per-lane queue limits divide the same
+ * bounded memory budget, while a single association can leave most of a
+ * higher-latency direct route unused. Truly single-core or unknown constrained
+ * devices retain one lane.
  */
 export function chooseDataLaneCount(
   deviceMemory?: number,
   hardwareConcurrency?: number,
 ): 1 | 2 {
-  if ((hardwareConcurrency ?? 0) < 6) return 1;
-  if (deviceMemory !== undefined && deviceMemory < 4) return 1;
+  if (hardwareConcurrency === undefined) return 1;
+  if (hardwareConcurrency < 2) return 1;
+  if (deviceMemory !== undefined && deviceMemory < 2) return 1;
   return 2;
 }
 
@@ -363,6 +366,16 @@ export type TransferProgress = {
 };
 
 export type PauseReason = "user" | "background";
+type PauseStateMessage = Extract<
+  TransferControlMessage,
+  { type: "pause-state" }
+>;
+type CancelMessage = Extract<TransferControlMessage, { type: "cancel" }>;
+type UrgentTransferSignal = Extract<
+  SignalData,
+  { kind: "transfer-control" }
+>;
+type RtcSignal = Exclude<SignalData, UrgentTransferSignal>;
 export type TransferPauseState = {
   paused: boolean;
   local: boolean;
@@ -736,6 +749,10 @@ export class PeerTransfer {
 
   async handleSignal(data: SignalData): Promise<void> {
     try {
+      if (data.kind === "transfer-control") {
+        await this.handleUrgentTransferControl(data);
+        return;
+      }
       const generation = data.generation ?? 0;
       const laneIndex = data.lane ?? 0;
       if (generation < this.connectionGeneration) return;
@@ -786,7 +803,7 @@ export class PeerTransfer {
     }
   }
 
-  private async handleAuxiliarySignal(data: SignalData): Promise<void> {
+  private async handleAuxiliarySignal(data: RtcSignal): Promise<void> {
     let lane = this.auxiliaryLane;
     if (!lane) {
       if (data.kind !== "description" || data.description.type !== "offer")
@@ -864,9 +881,13 @@ export class PeerTransfer {
     const changed = previous !== this.localPauseSignature();
     if (changed) this.localPauseRevision += 1;
     this.publishPauseState();
-    if (changed && this.controlChannel?.readyState === "open") {
+    if (!changed) return;
+
+    const message = this.pauseStateMessage();
+    this.sendUrgentTransferControl(message);
+    if (this.controlChannel?.readyState === "open") {
       try {
-        this.sendPauseState();
+        this.sendControl(message);
       } catch {
         // The local barrier is already active. A replacement control channel
         // resends the latest revision on open, so a close/send race is safe.
@@ -877,20 +898,16 @@ export class PeerTransfer {
 
   cancel(reason = "Transfer cancelled"): void {
     if (this.closed || this.completed || this.cancelled) return;
-    this.cancelled = true;
-    this.rejectReceiveWindowWaiters(new Error(reason));
+    const message: CancelMessage = { type: "cancel", reason };
+    this.sendUrgentTransferControl(message);
     if (this.controlChannel?.readyState === "open") {
       try {
-        this.sendControl({ type: "cancel", reason });
+        this.sendControl(message);
       } catch {
         // The channel can close between the ready-state check and send().
       }
     }
-    void this.sink?.abort().catch(() => undefined);
-    this.events.onCancelled(reason);
-    this.setActive(false);
-    for (const channel of this.dataChannels) channel?.close();
-    window.setTimeout(() => this.close(), 100);
+    this.applyCancellation(reason);
   }
 
   close(): void {
@@ -1290,16 +1307,7 @@ export class PeerTransfer {
         }
         break;
       case "cancel":
-        if (this.completed || this.cancelled) return;
-        this.cancelled = true;
-        this.rejectReceiveWindowWaiters(new Error(message.reason));
-        for (const waiter of this.pauseWaiters)
-          waiter.reject(new Error(message.reason));
-        this.pauseWaiters.clear();
-        await this.sink?.abort();
-        this.events.onCancelled(message.reason);
-        this.setActive(false);
-        for (const channel of this.dataChannels) channel?.close();
+        this.applyCancellation(message.reason);
         break;
       case "file-verified":
         this.finishVerification(message.fileId);
@@ -1327,13 +1335,7 @@ export class PeerTransfer {
         }
         break;
       case "pause-state":
-        if (message.revision !== undefined) {
-          if (message.revision <= this.remotePauseRevision) break;
-          this.remotePauseRevision = message.revision;
-        }
-        this.remotePaused = message.paused;
-        this.remotePauseReason = message.paused ? message.reason : undefined;
-        this.publishPauseState();
+        this.applyRemotePauseState(message);
         break;
       case "peer-ping":
         this.sendTransferControl({ type: "peer-pong", at: message.at });
@@ -1771,22 +1773,83 @@ export class PeerTransfer {
   }
 
   private sendPauseState(): void {
+    this.sendControl(this.pauseStateMessage());
+  }
+
+  private pauseStateMessage(): PauseStateMessage {
     const paused = this.localPauseReasons.size > 0;
     const reason = this.localPauseReason();
-    this.sendControl(
-      reason
-        ? {
-            type: "pause-state",
-            paused,
-            reason,
-            revision: this.localPauseRevision,
-          }
-        : {
-            type: "pause-state",
-            paused,
-            revision: this.localPauseRevision,
-          },
-    );
+    return reason
+      ? {
+          type: "pause-state",
+          paused,
+          reason,
+          revision: this.localPauseRevision,
+        }
+      : {
+          type: "pause-state",
+          paused,
+          revision: this.localPauseRevision,
+        };
+  }
+
+  private sendUrgentTransferControl(
+    control: PauseStateMessage | CancelMessage,
+  ): void {
+    if (!this.manifest || this.closed || this.completed) return;
+    void this.events
+      .onSignal({
+        kind: "transfer-control",
+        transferId: this.manifest.transferId,
+        control,
+      })
+      .catch(() => undefined);
+  }
+
+  private async handleUrgentTransferControl(
+    signal: UrgentTransferSignal,
+  ): Promise<void> {
+    if (
+      this.cancelled ||
+      this.completed ||
+      this.closed ||
+      !this.manifest ||
+      signal.transferId !== this.manifest.transferId
+    )
+      return;
+    if (signal.control.type === "pause-state") {
+      this.applyRemotePauseState(signal.control);
+      return;
+    }
+    this.applyCancellation(signal.control.reason);
+  }
+
+  private applyRemotePauseState(message: PauseStateMessage): void {
+    if (message.revision === undefined) {
+      // Once a revision-aware message has arrived, an unversioned message can
+      // only be an older rolling-deploy duplicate and must not overwrite it.
+      if (this.remotePauseRevision >= 0) return;
+    } else {
+      if (message.revision <= this.remotePauseRevision) return;
+      this.remotePauseRevision = message.revision;
+    }
+    this.remotePaused = message.paused;
+    this.remotePauseReason = message.paused ? message.reason : undefined;
+    this.publishPauseState();
+  }
+
+  private applyCancellation(reason: string): void {
+    if (this.completed || this.cancelled || this.closed) return;
+    this.cancelled = true;
+    const error = new Error(reason);
+    this.rejectReceiveWindowWaiters(error);
+    for (const waiter of this.pauseWaiters) waiter.reject(error);
+    this.pauseWaiters.clear();
+    void this.sink?.abort().catch(() => undefined);
+    this.events.onCancelled(reason);
+    this.setActive(false);
+    for (const channel of this.dataChannels) channel?.close();
+    window.setTimeout(() => this.close(), 100);
   }
 
   private bufferBarrier(channel: RTCDataChannel): Promise<void> | undefined {

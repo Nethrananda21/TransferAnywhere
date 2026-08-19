@@ -1,10 +1,10 @@
-# Transfer Anywhere
+# AllFileGo
 
-Transfer Anywhere is a browser-to-browser file transfer application designed for fast local transfers and reliable internet transfers without accounts or cloud storage.
+AllFileGo transfers files directly between browsers on local networks and across the internet, without accounts or cloud storage. The repository and container names retain the original Transfer Anywhere project identifier.
 
 A sender selects files or a folder, shares a QR code, link, or six-digit room code, and approves the receiver. File bytes then travel directly between the browsers through a reliable WebRTC DataChannel, including over the public internet when ICE can establish a peer-to-peer path. The signaling application handles coordination and short-lived room state only; it never receives file contents. TURN relay access is currently disabled end-to-end.
 
-## Product guarantees
+## Product behavior
 
 - No account or login.
 - Six-digit room code plus explicit sender approval.
@@ -59,16 +59,48 @@ WebSocket is the preferred signaling transport. If its upgrade is blocked, the b
 
 | Component                | Responsibility                                                                                           |
 | ------------------------ | -------------------------------------------------------------------------------------------------------- |
-| React + Vite client      | Pairing, file selection, transfer state, progress, pause/resume, and receiving.                          |
+| Astro + React web client | Static indexable pages plus an isolated React transfer console and WebRTC engine.                        |
 | WebRTC DataChannels      | Reliable ordered control plus reliable unordered, offset-framed file payload transport.                  |
 | Fastify signaling server | Room lifecycle, sender approval, encrypted signaling envelopes, and reconnect routing.                   |
 | Redis                    | Expiring room/session state, distributed room locks, rate counters, and cross-replica Pub/Sub.           |
 | coturn                   | Disabled optional Compose profile; it is not started and credentials are not issued in direct-only mode. |
 | Caddy                    | HTTPS, HTTP/3, compression, and load balancing across application replicas.                              |
 
+### Search and public-page architecture
+
+Astro generates the homepage fallback, product pages, security and privacy pages, `robots.txt`, and the sitemap as static HTML. The React application hydrates only the transfer console, so pairing and WebRTC behavior remain isolated from search-facing content. The production server:
+
+- serves only published static routes with `200` responses;
+- returns a real HTML `404` for unknown paths;
+- serves valid `/receive/<six-digit-code>` paths with `X-Robots-Tag: noindex`, `Cache-Control: no-store`, and `Referrer-Policy: no-referrer`;
+- computes CSP hashes from the exact generated inline hydration scripts and styles at startup; and
+- builds canonical URLs and sitemaps from `PUBLIC_URL`, so preview and production origins cannot accidentally canonicalize to each other.
+
+### Public pages
+
+AllFileGo publishes the following browser-facing pages. The homepage and eleven content pages are indexable and included in the sitemap. Receive sessions and error pages are deliberately excluded from search indexing.
+
+| Route                               | Search status | Purpose                                                                                                      |
+| ----------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------ |
+| `/`                                 | Indexable     | Provides the send-and-receive console and introduces direct browser-to-browser transfer.                     |
+| `/browser-to-browser-file-transfer` | Indexable     | Explains live browser pairing, sender approval, direct transfer, and when a stored link is a better choice.  |
+| `/file-transfer-comparison`         | Indexable     | Compares direct, temporary-link, cloud-drive, and app-based transfer by path, limits, privacy, and recovery.  |
+| `/local-file-transfer`              | Indexable     | Covers transfers on the same Wi-Fi, LAN, or hotspot and explains route labels and local-speed constraints.   |
+| `/send-large-files`                 | Indexable     | Describes bounded-memory streaming, storage requirements, pause and recovery, and transactional completion.  |
+| `/file-transfer-without-cloud`      | Indexable     | Defines the boundary between short-lived signaling metadata and file contents that remain between devices.  |
+| `/browser-compatibility`            | Indexable     | Documents major-browser support and the platform limits around folders, destinations, storage, and tabs.     |
+| `/how-it-works`                     | Indexable     | Walks through room creation, pairing verification, direct-route negotiation, transfer, and recovery.         |
+| `/security`                         | Indexable     | Explains room-code limits, sender approval, security-code comparison, encrypted signaling, and verification. |
+| `/privacy`                          | Indexable     | States what operational metadata the service processes and what file data never reaches its servers.        |
+| `/about`                            | Indexable     | Describes the product's purpose, priorities, evidence standard, and situations where another tool fits.      |
+| `/terms`                            | Indexable     | Defines permitted use, prohibited activity, user responsibilities, availability, and file-handling terms.   |
+| `/receive/<six-digit-code>`         | `noindex`     | Opens a short-lived receiver session without exposing room details to search engines or shared-page metadata. |
+| Unknown paths                       | Not indexable | Return a real HTML `404` page that directs visitors back to the transfer tool or published information.       |
+
 The WebRTC channels have separate roles:
 
 - `control-v1` carries manifests, readiness, pause state, committed offsets, integrity results, heartbeats, and cancellation.
+- Pause, resume, and stop are also sent as small end-to-end-encrypted signaling controls. Monotonic revisions make duplicate delivery idempotent and keep these user commands responsive when the SCTP association is busy with payload data.
 - `transfer-v3` carries framed binary chunks. Each frame contains a magic value, file index, byte offset, and payload length.
 
 Control remains reliable and ordered. Payload lanes are reliable and unordered, so one retransmitted Wi-Fi fragment does not prevent complete later messages from reaching the receiver. The receiver holds out-of-order frames only inside its advertised 2 to 8 MiB credit window, then writes and hashes them strictly by byte offset. Capable senders use two direct peer connections, which provide independent SCTP congestion windows; constrained and low-end devices stay on one. The total application queue is divided between lanes instead of multiplied. Opening extra DataChannels on one peer connection would not provide this benefit because they share one SCTP association and congestion window.
@@ -77,7 +109,7 @@ Control remains reliable and ordered. Payload lanes are reliable and unordered, 
 
 | Label                                      | Meaning                                                                                                                 |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| `Local network - no file data online`      | The selected remote candidate has a private, link-local, or mDNS address. File bytes stay on the local/private path.    |
+| `Local network (file data stays local)`    | The selected remote candidate has a private, link-local, or mDNS address. File bytes stay on the local/private path.    |
 | `Direct connection - internet may be used` | The browsers connected without TURN, but browser stats do not prove whether the route is local or crosses the internet. |
 | `Internet relay - data usage applies`      | Legacy label retained for compatibility; this route is unavailable while TURN is disabled.                              |
 | `Checking file route`                      | The selected candidate pair is not available in browser statistics yet.                                                 |
@@ -110,7 +142,7 @@ Stopping, integrity failure, storage failure, or session cancellation aborts ope
 
 ### Pause and recovery
 
-- Pause gates both sender enqueueing and receiver commit work. Bytes already handed to the browser transport remain bounded and are committed only after resume.
+- Pause gates both sender enqueueing and receiver commit work. Bytes already handed to the browser transport remain bounded and are committed only after resume. Stop cancels locally first, notifies the peer over both authenticated control paths, aborts transactional receiving, and ends the signaling room so recovery cannot restart an intentionally cancelled transfer.
 - When a page is backgrounded, the transfer is held because mobile browsers can suspend storage, workers, and timers unpredictably.
 - A Screen Wake Lock is requested where supported.
 - Network changes trigger ICE restart first and a complete peer-connection replacement when channels are no longer usable.
@@ -122,7 +154,7 @@ Stopping, integrity failure, storage failure, or session cancellation aborts ope
 ```text
 apps/
   server/                 Fastify signaling and room coordination
-  web/                    React client and transfer engine
+  web/                    Astro static pages, React transfer console, and transfer engine
 packages/
   protocol/               Shared validated signaling and transfer schemas
 deploy/
@@ -150,7 +182,7 @@ $env:REDIS_URL = "memory://"
 pnpm dev
 ```
 
-Open `http://localhost:5173`. Vite proxies `/ws` and `/api` to the signaling server on port 3000.
+Open `http://localhost:5173`. Astro's development server proxies `/ws` and `/api` to the signaling server on port 3000.
 
 Useful commands:
 
@@ -258,7 +290,7 @@ The included single-host Compose stack runs two application replicas by default.
 - WebRTC needs a secure context outside localhost.
 - `deviceMemory`, Wake Lock, directory selection, and candidate addresses are browser-dependent hints or capabilities.
 - iOS and Android may suspend background pages despite active network activity.
-- Folder receiving requires a browser with the File System Access directory picker, currently best supported by Chromium browsers.
+- Folder receiving requires the File System Access directory picker available in current Chromium browsers.
 - Browser Downloads require sufficient origin-private staging quota to guarantee that partial files are never exposed.
 - A phone's storage provider, SD card, cloud-backed file, hotspot radio, battery saver, VPN, or institutional firewall can be the throughput bottleneck.
 - Speed-test Mbps must be divided by eight for the theoretical MB/s ceiling, before protocol overhead. On different networks, the slower sender upload, receiver download, direct-path packet loss, RTT, NAT, and Wi-Fi uplink determine throughput.

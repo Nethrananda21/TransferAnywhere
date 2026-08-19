@@ -3,6 +3,8 @@ services:
     build:
       context: .
       target: app-runtime
+      args:
+        PUBLIC_URL: ${PUBLIC_URL}
     deploy:
       replicas: 2
     restart: unless-stopped

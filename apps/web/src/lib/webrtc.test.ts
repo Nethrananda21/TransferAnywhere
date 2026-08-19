@@ -139,11 +139,13 @@ describe("connection route classification", () => {
 });
 
 describe("device-aware transfer tuning", () => {
-  it("uses a second association only on capable senders", () => {
+  it("uses a second association without excluding bounded dual-core senders", () => {
     expect(chooseDataLaneCount(16, 8)).toBe(2);
     expect(chooseDataLaneCount(undefined, 6)).toBe(2);
-    expect(chooseDataLaneCount(2, 8)).toBe(1);
-    expect(chooseDataLaneCount(8, 4)).toBe(1);
+    expect(chooseDataLaneCount(2, 2)).toBe(2);
+    expect(chooseDataLaneCount(8, 4)).toBe(2);
+    expect(chooseDataLaneCount(1, 8)).toBe(1);
+    expect(chooseDataLaneCount(8, 1)).toBe(1);
     expect(chooseDataLaneCount()).toBe(1);
   });
 
@@ -359,6 +361,54 @@ describe("receiver-confirmed payload liveness", () => {
 });
 
 describe("pause enforcement", () => {
+  it("publishes each local pause revision over both control paths", () => {
+    const send = vi.fn();
+    const onSignal = vi.fn(async () => undefined);
+    type PauseSenderHarness = {
+      setPaused(reason: "user", paused: boolean): void;
+      localPauseRevision: number;
+    };
+    const peer = Object.create(PeerTransfer.prototype) as PauseSenderHarness;
+    Object.assign(peer, {
+      manifest: {
+        transferId: "31586c82-8eec-4f10-a884-f522cf87b209",
+        files: [],
+        totalBytes: 0,
+      },
+      closed: false,
+      completed: false,
+      localPauseReasons: new Set(),
+      localPauseRevision: 0,
+      remotePaused: false,
+      remotePauseReason: undefined,
+      lastPauseState: "false:false::",
+      pauseWaiters: new Set(),
+      transferRate: { reset: vi.fn() },
+      controlChannel: { readyState: "open", send },
+      events: { onPauseChange: vi.fn(), onSignal },
+    });
+
+    peer.setPaused("user", true);
+
+    expect(peer.localPauseRevision).toBe(1);
+    expect(JSON.parse(send.mock.calls[0]![0] as string)).toEqual({
+      type: "pause-state",
+      paused: true,
+      reason: "user",
+      revision: 1,
+    });
+    expect(onSignal).toHaveBeenCalledWith({
+      kind: "transfer-control",
+      transferId: "31586c82-8eec-4f10-a884-f522cf87b209",
+      control: {
+        type: "pause-state",
+        paused: true,
+        reason: "user",
+        revision: 1,
+      },
+    });
+  });
+
   it.each([
     { initiator: "receiver", localPaused: true, remotePaused: false },
     { initiator: "sender", localPaused: false, remotePaused: true },
@@ -467,6 +517,75 @@ describe("pause enforcement", () => {
 
     expect(peer.remotePaused).toBe(true);
     expect(peer.remotePauseRevision).toBe(2);
+  });
+
+  it("applies encrypted pause and resume without waiting behind payload control", async () => {
+    type PauseHarness = {
+      handleSignal(data: {
+        kind: "transfer-control";
+        transferId: string;
+        control: {
+          type: "pause-state";
+          paused: boolean;
+          reason?: "user";
+          revision: number;
+        };
+      }): Promise<void>;
+      handleControl(message: {
+        type: "pause-state";
+        paused: boolean;
+        revision?: number;
+      }): Promise<void>;
+      remotePaused: boolean;
+      remotePauseRevision: number;
+    };
+    const peer = Object.create(PeerTransfer.prototype) as PauseHarness;
+    Object.assign(peer, {
+      cancelled: false,
+      manifest: {
+        transferId: "31586c82-8eec-4f10-a884-f522cf87b209",
+        files: [],
+        totalBytes: 0,
+      },
+      remotePaused: false,
+      remotePauseReason: undefined,
+      remotePauseRevision: -1,
+      localPauseReasons: new Set(),
+      lastPauseState: "false:false::",
+      pauseWaiters: new Set(),
+      transferRate: { reset: vi.fn() },
+      lastPayloadProgressAt: performance.now(),
+      events: { onPauseChange: vi.fn() },
+    });
+
+    await peer.handleSignal({
+      kind: "transfer-control",
+      transferId: "31586c82-8eec-4f10-a884-f522cf87b209",
+      control: {
+        type: "pause-state",
+        paused: true,
+        reason: "user",
+        revision: 2,
+      },
+    });
+    await peer.handleControl({
+      type: "pause-state",
+      paused: false,
+      revision: 1,
+    });
+    expect(peer.remotePaused).toBe(true);
+
+    await peer.handleSignal({
+      kind: "transfer-control",
+      transferId: "31586c82-8eec-4f10-a884-f522cf87b209",
+      control: {
+        type: "pause-state",
+        paused: false,
+        revision: 3,
+      },
+    });
+    expect(peer.remotePaused).toBe(false);
+    expect(peer.remotePauseRevision).toBe(3);
   });
 
   it("discards a frame queued by an older connection generation", async () => {
@@ -627,6 +746,69 @@ describe("pause enforcement", () => {
         makeFrame(0, 6, new Uint8Array([5, 6, 7, 8])),
       ),
     ).toThrow("Overlapping out-of-order transfer frames");
+  });
+});
+
+describe("cancellation enforcement", () => {
+  it("stops locally once while publishing cancel over both control paths", async () => {
+    const send = vi.fn();
+    const close = vi.fn();
+    const abort = vi.fn(async () => undefined);
+    const onSignal = vi.fn(async () => undefined);
+    const onCancelled = vi.fn();
+    const setTimeout = vi.fn();
+    vi.stubGlobal("window", { setTimeout });
+    type CancelHarness = {
+      cancel(reason: string): void;
+      cancelled: boolean;
+    };
+    const peer = Object.create(PeerTransfer.prototype) as CancelHarness;
+    Object.assign(peer, {
+      manifest: {
+        transferId: "31586c82-8eec-4f10-a884-f522cf87b209",
+        files: [],
+        totalBytes: 0,
+      },
+      closed: false,
+      completed: false,
+      cancelled: false,
+      active: true,
+      lastSentOffsets: new Map(),
+      controlChannel: { readyState: "open", send },
+      dataChannels: [{ close }],
+      receiveWindowWaiters: new Set(),
+      pauseWaiters: new Set(),
+      sink: { abort },
+      events: {
+        onSignal,
+        onCancelled,
+        onActiveChange: vi.fn(),
+      },
+    });
+
+    peer.cancel("Transfer stopped by receiver");
+    peer.cancel("Transfer stopped by receiver");
+    await Promise.resolve();
+
+    expect(peer.cancelled).toBe(true);
+    expect(JSON.parse(send.mock.calls[0]![0] as string)).toEqual({
+      type: "cancel",
+      reason: "Transfer stopped by receiver",
+    });
+    expect(onSignal).toHaveBeenCalledOnce();
+    expect(onSignal).toHaveBeenCalledWith({
+      kind: "transfer-control",
+      transferId: "31586c82-8eec-4f10-a884-f522cf87b209",
+      control: {
+        type: "cancel",
+        reason: "Transfer stopped by receiver",
+      },
+    });
+    expect(abort).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(onCancelled).toHaveBeenCalledOnce();
+    expect(setTimeout).toHaveBeenCalledOnce();
+    vi.unstubAllGlobals();
   });
 });
 

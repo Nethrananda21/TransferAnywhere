@@ -82,17 +82,17 @@ type RelayPrompt = {
 };
 const ROUTE_DETAILS = {
   "local-direct": {
-    label: "Local network — no file data online",
+    label: "Local network (file data stays local)",
     detail:
       "The selected file-transfer path stays on a private or local network.",
   },
   direct: {
-    label: "Direct connection — internet may be used",
+    label: "Direct connection (internet may be used)",
     detail:
       "The browsers are connected directly without TURN, but the browser cannot prove whether this path stays local.",
   },
   relayed: {
-    label: "Internet relay — data usage applies",
+    label: "Internet relay (data usage applies)",
     detail:
       "The encrypted file transfer is passing through the TURN relay because a direct path was unavailable.",
   },
@@ -167,6 +167,7 @@ export function App() {
   const filesRef = useRef<File[]>([]);
   const transferActiveRef = useRef(false);
   const pauseStateRef = useRef<TransferPauseState>(RUNNING_PAUSE_STATE);
+  const userPausedRef = useRef(false);
   const roomCreationTimerRef = useRef<number | undefined>(undefined);
   const joinInFlightRef = useRef(false);
   const approvalInFlightRef = useRef(false);
@@ -174,6 +175,11 @@ export function App() {
   const relayPreparedRef = useRef(false);
   const relayAvailableRef = useRef(false);
   const [pairingPublicKey, setPairingPublicKey] = useState("");
+
+  useEffect(() => {
+    document.body.classList.toggle("transfer-session", mode !== "home");
+    return () => document.body.classList.remove("transfer-session");
+  }, [mode]);
 
   const lifecycle = useTransferLifecycle(transferActive, (hidden) => {
     peerRef.current?.setPaused("background", hidden);
@@ -268,7 +274,10 @@ export function App() {
         onActiveChange: (active) => {
           transferActiveRef.current = active;
           setTransferActive(active);
-          if (!active) setUserPaused(false);
+          if (!active) {
+            userPausedRef.current = false;
+            setUserPaused(false);
+          }
         },
         onPauseChange: (next) => {
           pauseStateRef.current = next;
@@ -596,7 +605,7 @@ export function App() {
     setFiles(selected);
     setMode("send");
     setError("");
-    setStatus("Creating secure room…");
+    setStatus("Creating room…");
     finishRoomCreation();
     roomCreationTimerRef.current = window.setTimeout(
       () =>
@@ -701,19 +710,29 @@ export function App() {
   };
 
   const togglePause = () => {
-    if (!peerRef.current || !transferActive) return;
-    const next = !userPaused;
+    const peer = peerRef.current;
+    if (!peer || !transferActiveRef.current) return;
+    const next = !userPausedRef.current;
+    userPausedRef.current = next;
     setUserPaused(next);
-    peerRef.current.setPaused("user", next);
+    peer.setPaused("user", next);
   };
 
   const stopTransfer = () => {
-    if (!peerRef.current || !transferActive) return;
+    const peer = peerRef.current;
+    if (!peer || !transferActiveRef.current) return;
     const reason =
       mode === "send"
         ? "Transfer stopped by sender"
         : "Transfer stopped by receiver";
-    peerRef.current.cancel(reason);
+    peer.cancel(reason);
+    // The direct control message stops the hot path immediately. Ending the
+    // room after the encrypted control queue drains makes stop durable when a
+    // DataChannel closes at the same moment and prevents recovery from treating
+    // an intentional stop as a transient network failure.
+    void signalSendQueueRef.current
+      .then(() => signalingRef.current?.send({ type: "leave" }))
+      .catch(() => undefined);
   };
 
   const chooseRelay = async (approved: boolean) => {
@@ -779,7 +798,7 @@ export function App() {
       : receivedFolderTarget;
 
   return (
-    <Shell connected={signalingConnected}>
+    <Shell connected={signalingConnected} home={mode === "home"}>
       {mode === "home" && (
         <Home
           roomCode={roomCode}
@@ -914,7 +933,7 @@ export function App() {
               <div className="join-icon">
                 <ArrowDownToLine size={28} />
               </div>
-              <h1>Join a nearby transfer</h1>
+              <h1>Join a transfer</h1>
               <p>
                 The sender will approve this device before any file details are
                 shared.
@@ -981,7 +1000,7 @@ export function App() {
                   <>
                     <FolderDown size={18} />
                     <span>
-                      Choose a destination. TransferAnywhere will create{" "}
+                      Choose a destination. AllFileGo will create{" "}
                       {receivedFolderDescription} there, preserve its structure,
                       and save only complete, verified files.
                     </span>
@@ -1058,19 +1077,21 @@ export function App() {
 
 function Shell({
   connected,
+  home = false,
   children,
 }: {
   connected: boolean;
+  home?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${home ? "home-shell" : ""}`}>
       <header className="topbar">
-        <a className="brand" href="/" aria-label="Transfer Anywhere home">
+        <a className="brand" href="/" aria-label="AllFileGo home">
           <span className="brand-mark">
             <Zap size={17} fill="currentColor" />
           </span>
-          <span>Transfer Anywhere</span>
+          <span>AllFileGo</span>
         </a>
         <div
           className={`signal-pill ${connected ? "online" : ""}`}
@@ -1140,24 +1161,20 @@ function Home(props: {
         <div className="hero-badge">
           <Wifi size={14} /> Direct by default
         </div>
-        <h1>
-          Send files.
-          <br />
-          Skip the cloud.
-        </h1>
+        <h1>Send files. Skip the cloud.</h1>
         <p>
-          Fast device-to-device transfer in your browser. No account, upload, or
-          installation required.
+          Send files directly from one device to another in the browser. No
+          account, app, or cloud upload required.
         </p>
         <div className="trust-row">
           <span>
-            <Zap size={16} /> Local-first
+            <Zap size={16} /> Uses local network when available
           </span>
           <span>
             <ShieldCheck size={16} /> SHA-256 verified
           </span>
           <span>
-            <Gauge size={16} /> Low-memory streaming
+            <Gauge size={16} /> Bounded memory use
           </span>
         </div>
       </section>
@@ -1181,11 +1198,9 @@ function Home(props: {
           </div>
           <span className="eyebrow">Send files</span>
           <h2>
-            {props.dragging
-              ? "Drop to start"
-              : "Drag and drop files or folders here"}
+            {props.dragging ? "Drop to start" : "Drop files or a folder here"}
           </h2>
-          <p>Any file type, up to {MAX_TRANSFER_FILES} files per transfer.</p>
+          <p>Any file type, up to {MAX_TRANSFER_FILES} files.</p>
           <div className="picker-actions">
             <label className="button primary native-file-picker">
               Choose files <UploadCloud size={17} />
@@ -1222,7 +1237,7 @@ function Home(props: {
         </div>
 
         <div className="console-divider">
-          <span>or receive</span>
+          <span>or</span>
         </div>
 
         <div className="receive-panel">
@@ -1427,10 +1442,10 @@ function TransferOverview(props: {
           </span>
           <h2>
             {props.complete
-              ? "Everything arrived safely"
+              ? "All files received and verified"
               : props.progress
                 ? `${Math.round(percent)}% received`
-                : "Ready when the other device is"}
+                : "Waiting for the other device"}
           </h2>
         </div>
         <div
@@ -1524,7 +1539,7 @@ function TransferOverview(props: {
             <strong>
               {props.transport === "local-direct"
                 ? "Local transfer is slower than expected."
-                : "About this internet speed."}
+                : "Internet transfer is slower than expected."}
             </strong>{" "}
             {speedAdvice}
             {senderSourceAdvice}

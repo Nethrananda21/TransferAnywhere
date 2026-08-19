@@ -1,0 +1,99 @@
+---
+import "../seo.css";
+import BrandMark from "../components/BrandMark.astro";
+
+type Props = {
+  title: string;
+  description: string;
+  canonicalPath?: string;
+  noindex?: boolean;
+  pageSchema?: Record<string, unknown> | Record<string, unknown>[];
+  chrome?: boolean;
+};
+
+const {
+  title,
+  description,
+  canonicalPath = Astro.url.pathname,
+  noindex = false,
+  pageSchema,
+  chrome = true,
+} = Astro.props;
+const site = Astro.site ?? new URL("https://allfilego.com");
+const canonical = new URL(canonicalPath, site);
+const currentPath = Astro.url.pathname.replace(/\/$/, "") || "/";
+const isCurrent = (path: string) => currentPath === path;
+const schemas = [
+  {
+    "@context": "https://schema.org",
+    "@type": "WebSite",
+    "@id": new URL("/#website", site).toString(),
+    name: "AllFileGo",
+    alternateName: "All File Go",
+    url: site.toString(),
+    inLanguage: "en",
+  },
+  ...(pageSchema ? (Array.isArray(pageSchema) ? pageSchema : [pageSchema]) : []),
+];
+const schemaJson = JSON.stringify(schemas).replaceAll("<", "\\u003c");
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#f7f9f8" />
+    <meta name="description" content={description} />
+    {noindex && <meta name="robots" content="noindex" />}
+    <link rel="canonical" href={canonical} />
+    <link rel="sitemap" href="/sitemap-index.xml" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="AllFileGo" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta name="twitter:card" content="summary" />
+    <script type="application/ld+json" set:html={schemaJson} />
+    <title>{title}</title>
+  </head>
+  <body class:list={{ "content-site": chrome }}>
+    {
+      chrome && (
+        <header class="site-header">
+          <a class="site-brand" href="/" aria-label="AllFileGo home">
+            <BrandMark />
+            <strong>AllFileGo</strong>
+          </a>
+          <nav aria-label="Main navigation">
+            <a href="/how-it-works" aria-current={isCurrent("/how-it-works") ? "page" : undefined}>How it works</a>
+            <a href="/security" aria-current={isCurrent("/security") ? "page" : undefined}>Security</a>
+            <a href="/browser-compatibility" aria-current={isCurrent("/browser-compatibility") ? "page" : undefined}>Compatibility</a>
+            <a class="site-cta" href="/#transfer-tool">Send files</a>
+          </nav>
+        </header>
+      )
+    }
+    <slot />
+    {
+      chrome && (
+        <footer class="site-footer">
+          <div>
+            <strong>AllFileGo</strong>
+            <p>Direct browser file transfer without cloud file storage.</p>
+          </div>
+          <nav aria-label="Footer navigation">
+            <a href="/about">About</a>
+            <a href="/privacy">Privacy</a>
+            <a href="/terms">Terms</a>
+            <a href="/security">Security</a>
+          </nav>
+        </footer>
+      )
+    }
+  </body>
+</html>

@@ -1,0 +1,90 @@
+---
+import BrandMark from "./BrandMark.astro";
+---
+
+<div class="app-shell home-shell static-transfer-shell">
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="AllFileGo home">
+      <BrandMark class="brand-mark" />
+      <span>AllFileGo</span>
+    </a>
+    <div class="signal-pill" role="status">
+      <span></span>
+      Preparing transfer controls
+    </div>
+  </header>
+  <main>
+    <div class="home-layout">
+      <section class="hero">
+        <div class="hero-badge">Direct by default</div>
+        <h1>Send files. Skip the cloud.</h1>
+        <p>
+          Send files directly from one device to another in the browser. No
+          account, app, or cloud upload required.
+        </p>
+        <div class="trust-row">
+          <span>Uses local network when available</span>
+          <span>SHA-256 verified</span>
+          <span>Bounded memory use</span>
+        </div>
+      </section>
+      <section
+        class="transfer-console card"
+        aria-busy="true"
+        aria-label="Preparing send and receive controls"
+      >
+        <div class="drop-zone static-drop-zone">
+          <div class="drop-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 16V4"></path>
+              <path d="m7 9 5-5 5 5"></path>
+              <path d="M20 15.5A4.5 4.5 0 0 1 15.5 20h-7A4.5 4.5 0 1 1 10 11.26"></path>
+            </svg>
+          </div>
+          <span class="eyebrow">Send files</span>
+          <h2>Drop files or a folder here</h2>
+          <p>Any file type, up to 100 files.</p>
+          <div class="picker-actions" aria-hidden="true">
+            <span class="button primary">Choose files</span>
+            <span class="button secondary">Choose folder</span>
+          </div>
+          <small>Nothing leaves this device until you approve a receiver.</small>
+        </div>
+
+        <div class="console-divider"><span>or</span></div>
+
+        <div class="receive-panel">
+          <div class="receive-heading">
+            <div class="receive-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 3v12"></path>
+                <path d="m7 10 5 5 5-5"></path>
+                <path d="M5 21h14"></path>
+              </svg>
+            </div>
+            <div>
+              <span class="eyebrow">Receive files</span>
+              <h2>Join with a room code</h2>
+            </div>
+          </div>
+          <label class="field-label" for="static-device-name">Device name</label>
+          <input
+            id="static-device-name"
+            class="text-input"
+            value="Your device"
+            disabled
+          />
+          <div class="join-row">
+            <input
+              class="code-input"
+              aria-label="Six-digit room code"
+              placeholder="000 000"
+              disabled
+            />
+            <button class="button dark" disabled>Connect</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>

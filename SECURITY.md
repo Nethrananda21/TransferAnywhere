@@ -8,9 +8,9 @@ Include the affected commit or deployment, browser and operating system, reprodu
 
 ## Security boundaries
 
-Transfer Anywhere is designed so the signaling application, Redis, and TURN never receive plaintext file contents during normal operation. Browser-generated ephemeral keys protect signaling after sender approval. Direct and TURN WebRTC paths use DTLS.
+The signaling application, Redis, and TURN do not receive plaintext file contents during normal operation. Browser-generated ephemeral keys protect signaling after sender approval. Direct and TURN WebRTC paths use DTLS.
 
-The service necessarily processes connection metadata such as IP addresses, device labels supplied during pairing, room lifecycle, timing, selected route, and encrypted frame sizes. It does not provide anonymity.
+The service processes connection metadata such as IP addresses, device labels supplied during pairing, room lifecycle, timing, selected route, and encrypted frame sizes. It does not provide anonymity.
 
 The trusted computing base includes the browser, operating system, extensions, the JavaScript delivered by the HTTPS origin, and the user's verification of the displayed security code. A compromised web origin can serve malicious JavaScript and is therefore outside end-to-end protocol protection. The six-digit room code is an address, not a secret; sender approval and security-code comparison are required.
 

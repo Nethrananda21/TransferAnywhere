@@ -15,6 +15,26 @@ const encryptedSignal = z
   .min(32)
   .max(MAX_SIGNAL_BYTES - 128);
 
+const pauseStateSchema = z
+  .object({
+    type: z.literal("pause-state"),
+    paused: z.boolean(),
+    reason: z.enum(["user", "background"]).optional(),
+    // Optional on the DataChannel for rolling-deploy compatibility. Current
+    // clients always include it, including on the encrypted urgent path.
+    revision: safeInteger.optional(),
+  })
+  .strict();
+
+const cancelTransferSchema = z
+  .object({ type: z.literal("cancel"), reason: z.string().min(1).max(256) })
+  .strict();
+
+const urgentTransferControlSchema = z.discriminatedUnion("type", [
+  pauseStateSchema,
+  cancelTransferSchema,
+]);
+
 export const signalDataSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -54,6 +74,13 @@ export const signalDataSchema = z.discriminatedUnion("kind", [
         })
         .strict()
         .nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("transfer-control"),
+      transferId: z.string().uuid(),
+      control: urgentTransferControlSchema,
     })
     .strict(),
 ]);
@@ -340,17 +367,7 @@ export const transferControlSchema = z.discriminatedUnion("type", [
       offset: safeInteger,
     })
     .strict(),
-  z
-    .object({
-      type: z.literal("pause-state"),
-      paused: z.boolean(),
-      reason: z.enum(["user", "background"]).optional(),
-      // Revisions make state changes monotonic across ICE restarts and the
-      // direct-to-relay connection replacement. Optional for a rolling deploy
-      // where one already-open tab may still run the previous protocol.
-      revision: safeInteger.optional(),
-    })
-    .strict(),
+  pauseStateSchema,
   z.object({ type: z.literal("peer-ping"), at: safeInteger }).strict(),
   z.object({ type: z.literal("peer-pong"), at: safeInteger }).strict(),
   z
@@ -359,9 +376,7 @@ export const transferControlSchema = z.discriminatedUnion("type", [
       transferId: z.string().uuid(),
     })
     .strict(),
-  z
-    .object({ type: z.literal("cancel"), reason: z.string().min(1).max(256) })
-    .strict(),
+  cancelTransferSchema,
 ]);
 
 export type TransferControlMessage = z.infer<typeof transferControlSchema>;

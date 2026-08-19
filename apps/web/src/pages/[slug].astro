@@ -1,0 +1,160 @@
+---
+import { pageBySlug, pages, type ContentPage } from "../content/pages";
+import PageOverview from "../components/PageOverview.astro";
+import SeoLayout from "../layouts/SeoLayout.astro";
+
+export function getStaticPaths() {
+  return pages.map((page) => ({ params: { slug: page.slug }, props: { page } }));
+}
+
+type Props = { page: ContentPage };
+const { page } = Astro.props;
+const site = Astro.site ?? new URL("https://allfilego.com");
+const pageUrl = new URL(page.slug, site);
+
+function sectionId(heading: string): string {
+  return heading
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "");
+}
+
+const sections = page.sections.map((section) => ({
+  ...section,
+  id: sectionId(section.heading),
+}));
+const relatedPages = page.related
+  .map((slug) => pageBySlug.get(slug))
+  .filter((related): related is ContentPage => Boolean(related));
+
+const pageActions: Record<string, { primary: string; primaryHref: string; secondary: string; secondaryHref: string }> = {
+  "how-it-works": { primary: "Start a transfer", primaryHref: "/#transfer-tool", secondary: "View the connection map", secondaryHref: "#page-overview" },
+  security: { primary: "Review security layers", primaryHref: "#page-overview", secondary: "Start a transfer", secondaryHref: "/#transfer-tool" },
+  "browser-compatibility": { primary: "Check browser support", primaryHref: "#page-overview", secondary: "Start a transfer", secondaryHref: "/#transfer-tool" },
+  "file-transfer-comparison": { primary: "Compare transfer methods", primaryHref: "#page-overview", secondary: "Start a transfer", secondaryHref: "/#transfer-tool" },
+  privacy: { primary: "Read the privacy details", primaryHref: "#article-content", secondary: "Start a transfer", secondaryHref: "/#transfer-tool" },
+  terms: { primary: "Read the terms", primaryHref: "#article-content", secondary: "Start a transfer", secondaryHref: "/#transfer-tool" },
+  about: { primary: "See what we prioritize", primaryHref: "#page-overview", secondary: "Start a transfer", secondaryHref: "/#transfer-tool" },
+};
+const actions = pageActions[page.slug] ?? {
+  primary: "Start a transfer",
+  primaryHref: "/#transfer-tool",
+  secondary: "Read the guide",
+  secondaryHref: "#article-content",
+};
+
+const breadcrumbSchema = {
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "@id": `${pageUrl.toString()}#breadcrumb`,
+  itemListElement: [
+    {
+      "@type": "ListItem",
+      position: 1,
+      name: "AllFileGo",
+      item: site.toString(),
+    },
+    {
+      "@type": "ListItem",
+      position: 2,
+      name: page.heading,
+      item: pageUrl.toString(),
+    },
+  ],
+};
+const webPageSchema = {
+  "@context": "https://schema.org",
+  "@type": page.slug === "about" ? "AboutPage" : "WebPage",
+  "@id": `${pageUrl.toString()}#webpage`,
+  name: page.heading,
+  description: page.description,
+  url: pageUrl.toString(),
+  inLanguage: "en",
+  breadcrumb: { "@id": `${pageUrl.toString()}#breadcrumb` },
+  isPartOf: {
+    "@type": "WebSite",
+    "@id": new URL("/#website", site).toString(),
+    name: "AllFileGo",
+    url: site.toString(),
+  },
+};
+---
+
+<SeoLayout
+  title={page.title}
+  description={page.description}
+  canonicalPath={`/${page.slug}`}
+  pageSchema={[breadcrumbSchema, webPageSchema]}
+>
+  <main class="content-main">
+    <article class="content-article">
+      <header class="article-header">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="/">Home</a>
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">{page.heading}</span>
+        </nav>
+        <span class="content-eyebrow">{page.eyebrow}</span>
+        <h1>{page.heading}</h1>
+        <p class="article-dek">{page.introduction}</p>
+        <div class="article-actions">
+          <a class="content-primary-action" href={actions.primaryHref}>{actions.primary}</a>
+          <a class="text-action" href={actions.secondaryHref}>{actions.secondary} <span aria-hidden="true">→</span></a>
+        </div>
+      </header>
+
+      <PageOverview page={page} />
+
+      <nav class="article-toc" aria-label="On this page">
+        <strong>On this page</strong>
+        {sections.map((section, index) => <a href={`#${section.id}`}><span>{String(index + 1).padStart(2, "0")}</span>{section.heading}</a>)}
+      </nav>
+
+      <div class="article-layout" id="article-content">
+        <div class="article-body">
+          {
+            sections.map((section, index) => (
+              <section id={section.id}>
+                <span class="section-number" aria-hidden="true">
+                  {String(index + 1).padStart(2, "0")}
+                </span>
+                <h2>{section.heading}</h2>
+                {section.paragraphs.map((paragraph) => <p>{paragraph}</p>)}
+                {section.bullets && (
+                  <ul>
+                    {section.bullets.map((bullet) => <li>{bullet}</li>)}
+                  </ul>
+                )}
+              </section>
+            ))
+          }
+        </div>
+      </div>
+
+      <aside class="related-pages" id="related-reading">
+        <div class="related-heading">
+          <span class="content-eyebrow">Continue reading</span>
+          <h2>Related information</h2>
+        </div>
+        <nav aria-label="Related information">
+          {
+            relatedPages.map((related, index) => (
+              <a href={`/${related.slug}`}>
+                <span class="related-index" aria-hidden="true">
+                  {String(index + 1).padStart(2, "0")}
+                </span>
+                <span class="related-copy">
+                  <strong>{related.heading}</strong>
+                  <small>{related.description}</small>
+                </span>
+                <span class="related-cue" aria-hidden="true">→</span>
+              </a>
+            ))
+          }
+        </nav>
+      </aside>
+    </article>
+  </main>
+</SeoLayout>

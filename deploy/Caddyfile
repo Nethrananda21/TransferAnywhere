@@ -1,3 +1,12 @@
+{
+	# Prefer Let's Encrypt's broadly trusted RSA root chain. ISRG Root X1 is
+	# supported by substantially more older desktop and mobile trust stores than
+	# the newer X2 chain, which matters for a cross-device transfer service.
+	preferred_chains {
+		root_common_name "ISRG Root X1"
+	}
+}
+
 {$DOMAIN} {
 	encode zstd gzip
 	reverse_proxy {

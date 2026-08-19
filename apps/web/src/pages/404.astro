@@ -1,0 +1,19 @@
+---
+import SeoLayout from "../layouts/SeoLayout.astro";
+---
+
+<SeoLayout
+  title="Page not found | AllFileGo"
+  description="The requested AllFileGo page could not be found."
+  canonicalPath="/404"
+  noindex={true}
+>
+  <main class="content-main error-page">
+    <section class="error-card">
+      <span class="content-eyebrow">404</span>
+      <h1>That page does not exist</h1>
+      <p>The transfer tool and help pages are still available.</p>
+      <a class="content-primary-action" href="/">Open AllFileGo</a>
+    </section>
+  </main>
+</SeoLayout>

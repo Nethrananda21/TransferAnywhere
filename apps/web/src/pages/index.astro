@@ -1,0 +1,56 @@
+---
+import { App } from "../App";
+import BrandMark from "../components/BrandMark.astro";
+import HomeEvidence from "../components/HomeEvidence.astro";
+import StaticTransferShell from "../components/StaticTransferShell.astro";
+import SeoLayout from "../layouts/SeoLayout.astro";
+import "../styles.css";
+
+const title = "AllFileGo | Browser-to-Browser File Transfer";
+const description =
+  "Send files directly between devices with a QR code, private link, sender approval, WebRTC, and no account or AllFileGo cloud copy.";
+const site = Astro.site ?? new URL("https://allfilego.com");
+const applicationSchema = {
+  "@context": "https://schema.org",
+  "@type": "WebApplication",
+  "@id": new URL("/#webapp", site).toString(),
+  name: "AllFileGo",
+  url: site.toString(),
+  description,
+  inLanguage: "en",
+  isPartOf: { "@id": new URL("/#website", site).toString() },
+  applicationCategory: "UtilitiesApplication",
+  operatingSystem: "Any supported modern web browser",
+  browserRequirements: "Requires JavaScript and WebRTC DataChannel support",
+  offers: {
+    "@type": "Offer",
+    price: "0",
+    priceCurrency: "USD",
+  },
+};
+---
+
+<SeoLayout
+  title={title}
+  description={description}
+  canonicalPath="/"
+  pageSchema={applicationSchema}
+  chrome={false}
+>
+  <div id="transfer-tool">
+    <App client:only="react">
+      <StaticTransferShell slot="fallback" />
+    </App>
+  </div>
+  <HomeEvidence />
+  <footer class="home-site-footer">
+    <a href="/" class="site-brand"><BrandMark /><strong>AllFileGo</strong></a>
+    <nav aria-label="Product and legal information">
+      <a href="/how-it-works">How it works</a>
+      <a href="/security">Security</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/about">About</a>
+      <a href="/terms">Terms</a>
+    </nav>
+  </footer>
+</SeoLayout>

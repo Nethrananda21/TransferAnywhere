@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
-import fastifyStatic from "@fastify/static";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
 import { MAX_SIGNAL_BYTES, parseClientMessage } from "@transfer/protocol";
@@ -13,6 +12,8 @@ import {
   SignalingBacklogError,
 } from "./http-signaling.js";
 import { RoomRegistry } from "./rooms.js";
+import { staticCspHashes } from "./static-csp.js";
+import { registerStaticPages } from "./static-pages.js";
 import { createRoomStore } from "./store.js";
 
 const app = Fastify({
@@ -70,6 +71,13 @@ function allowedOrigin(origin: string | undefined): boolean {
   return Boolean(origin && config.allowedOrigins.has(origin));
 }
 
+const staticDir = config.STATIC_DIR
+  ? resolve(config.STATIC_DIR)
+  : resolve(process.cwd(), "../web/dist");
+const staticHashes = existsSync(staticDir)
+  ? staticCspHashes(staticDir)
+  : { scripts: [], styles: [] };
+
 await app.register(helmet, {
   global: true,
   contentSecurityPolicy: {
@@ -77,11 +85,13 @@ await app.register(helmet, {
       defaultSrc: ["'self'"],
       connectSrc: ["'self'", "ws:", "wss:"],
       imgSrc: ["'self'", "data:", "blob:"],
-      styleSrc: ["'self'", "'unsafe-inline'"],
+      styleSrc: ["'self'"],
+      styleSrcElem: ["'self'", ...staticHashes.styles],
+      styleSrcAttr: ["'unsafe-inline'"],
       workerSrc: ["'self'", "blob:"],
       objectSrc: ["'none'"],
       frameAncestors: ["'none'"],
-      scriptSrc: ["'self'", "'wasm-unsafe-eval'"],
+      scriptSrc: ["'self'", "'wasm-unsafe-eval'", ...staticHashes.scripts],
       upgradeInsecureRequests: config.NODE_ENV === "production" ? [] : null,
     },
   },
@@ -352,33 +362,7 @@ app.get("/ws", { websocket: true }, (socket, request) => {
   socket.on("error", (error) => request.log.warn({ error }, "WebSocket error"));
 });
 
-const staticDir = config.STATIC_DIR
-  ? resolve(config.STATIC_DIR)
-  : resolve(process.cwd(), "../web/dist");
-if (existsSync(staticDir)) {
-  await app.register(fastifyStatic, {
-    root: staticDir,
-    wildcard: false,
-    setHeaders(response, filePath) {
-      response.header(
-        "Cache-Control",
-        /[\\/]assets[\\/]/u.test(filePath)
-          ? "public, max-age=31536000, immutable"
-          : "no-cache",
-      );
-    },
-  });
-  app.setNotFoundHandler((request, reply) => {
-    if (
-      request.method === "GET" &&
-      !request.url.startsWith("/api/") &&
-      request.headers.accept?.includes("text/html")
-    ) {
-      return reply.sendFile("index.html");
-    }
-    return reply.code(404).send({ error: "Not found" });
-  });
-}
+await registerStaticPages(app, staticDir);
 
 const shutdown = async (signal: string) => {
   app.log.info({ signal }, "Shutting down");
